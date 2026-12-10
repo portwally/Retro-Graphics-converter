@@ -77,3 +77,8 @@ AppStoreAssets/4.6.1/
 AppStoreAssets/tools/
 AppStoreAssets/description-4.6.txt
 AppStoreAssets/whats-new-4.6.txt
+
+# Local notes and Xcode Cloud settings
+AUDIT-REPORT.md
+facebook-post.md
+Retro-Graphics-Converter.xcodeproj/xcshareddata/xcodecloud/
