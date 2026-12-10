@@ -71,3 +71,7 @@ todo.md
 
 # Window captures for the App Store screenshots (stay local)
 AppStoreAssets/source/
+
+# App Store texts per version and the upload tools (stay local)
+AppStoreAssets/4.6.1/
+AppStoreAssets/tools/
