@@ -305,12 +305,38 @@ struct ContentView: View {
             }
             .overlay {
                 // Empty-state hint; it ignores clicks so drops still reach the list
-                if filteredImages.isEmpty {
+                if imageItems.isEmpty {
+                    // Import panel like BitPast's: icon, text and an Open button
+                    VStack(spacing: 16) {
+                        Group {
+                            Image(systemName: "photo.stack")
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 64, height: 64)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                            Text("Drag Images Here")
+                                .font(.title3)
+                                .fontWeight(.medium)
+                                .foregroundColor(.secondary)
+                            Text("or")
+                                .font(.subheadline)
+                                .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                        }
+                        .allowsHitTesting(false)
+                        Button(action: { openFiles() }) {
+                            Label("Open Images…", systemImage: "folder")
+                                .padding(.horizontal, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    }
+                    .padding()
+                } else if filteredImages.isEmpty {
                     VStack(spacing: 8) {
-                        Image(systemName: imageItems.isEmpty ? "square.and.arrow.down.on.square" : "line.3.horizontal.decrease.circle")
+                        Image(systemName: "line.3.horizontal.decrease.circle")
                             .font(.system(size: 32))
-                        Text(imageItems.isEmpty ? "Drag and drop pictures or disk images here to import them"
-                                                : "No pictures for this filter")
+                        Text("No pictures for this filter")
                             .font(.callout)
                             .multilineTextAlignment(.center)
                     }
