@@ -68,3 +68,6 @@ AppStoreAssets/screenshots/
 
 # Personal to-do list (not part of the repo)
 todo.md
+
+# Window captures for the App Store screenshots (stay local)
+AppStoreAssets/source/
