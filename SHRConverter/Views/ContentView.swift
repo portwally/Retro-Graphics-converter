@@ -1265,9 +1265,12 @@ struct ContentView: View {
                     cgImage = bbcResult.image
                     finalType = bbcResult.type
                 } else {
-                    // Use original name for non-Apple II formats (fileType 0) to preserve extension,
-                    // but nameWithTypeInfo for ProDOS files to pass file type info
-                    let filename = entry.fileType == 0 ? entry.name : entry.nameWithTypeInfo
+                    // nameWithTypeInfo ("NAME#ttaaaa") only for ProDOS and DOS 3.3 files, whose type and
+                    // aux type say what the file is. Other disks (C64 PRG = type 2 ...) keep the plain
+                    // name: the tag would hide the extension and turn off C64 detection by size and
+                    // load address, so most C64 pictures did not import (and .cle came out as Hi-Res)
+                    let hasAppleIIType = entry.fileSystem == .prodos || entry.fileSystem == .dos33
+                    let filename = hasAppleIIType && entry.fileType != 0 ? entry.nameWithTypeInfo : entry.name
                     decodeFilename = filename
                     let decodeResult = SHRDecoder.decode(data: entry.data, filename: filename)
                     cgImage = decodeResult.image

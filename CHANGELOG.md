@@ -1,5 +1,15 @@
 # Changelog
 
+## Version 4.6.1 - 2026-12-10
+
+### Interface
+
+- **Import Panel**: the empty Image Browser now shows an icon, "Drag Images Here" and an Open Images button, as in BitPast
+
+### Fixes
+
+- **C64 Pictures Imported from Disks**: importing from a D64/D71/D81 catalog passed each file to the decoder with a ProDOS file-type tag (`NAME#020000`), which hid the extension and turned off C64 detection by size and load address. Most of the new C64 formats did not import (11 of the 59 pictures on the C64 test disk), and Centauri Logo pictures came out as garbled Hi-Res. The tag is now only added for ProDOS and DOS 3.3 files
+
 ## Version 4.6 - 2026-10-31
 
 More pictures from Apple IIgs and Commodore 64 disks, and correct colors for 640-mode pictures.
@@ -12,10 +22,6 @@ More pictures from Apple IIgs and Commodore 64 disks, and correct colors for 640
 - **Apple IIgs Finder Icons**: icon files (ProDOS type $CA) open as a sheet of all their icons, large and small, in the Finder's 640-mode colors. The colors can be edited in the palette editor
 - **More C64 Formats**: Doodle, Hi-Eddi, Hires-Editor, Hi-Pic Creator, Run Paint, Vidcom 64, Picasso 64, Dolphin Ed, Blazing Paddles, Wigmore Artist 64, Image System, Saracen Paint, CDU-Paint, Micro Illustrator, Drazpaint, Star Painter and plain 8,002-byte hires bitmaps now open, as do packed Koala (GG), packed Doodle (JJ), packed Drazpaint and Amica Paint pictures. Files on C64 disks have no extension, so they are recognized by size and load address (and GG/JJ names). Palette editing works for all of them
 - **C64 FLI and Interlace**: FLI, FLI Designer, FLI Graph, FLI Editor, FLI Profi, AFLI, Hires FLI Designer, CFLI, Flash FLI, Big FLI, Flip, Hires Manager, Gunpaint, Funpaint, Pixel Perfect, Drazlace, True Paint, ECI, Hires Interlace, Interlace Hires Editor, Hireslace Editor, Cheese and Image System hires pictures now open, packed versions included. Interlaced pictures show both frames blended, as on a real C64. FLI pictures are 296 pixels wide, as the leftmost 24 pixels are lost to the FLI bug
-
-### Interface
-
-- **Import Panel**: the empty Image Browser now shows an icon, "Drag Images Here" and an Open Images button, as in BitPast
 
 ### Fixes
 
