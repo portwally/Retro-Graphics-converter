@@ -75,3 +75,5 @@ AppStoreAssets/source/
 # App Store texts per version and the upload tools (stay local)
 AppStoreAssets/4.6.1/
 AppStoreAssets/tools/
+AppStoreAssets/description-4.6.txt
+AppStoreAssets/whats-new-4.6.txt
