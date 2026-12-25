@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Palette Edits Keep Other Changes**: editing or resetting colors after a crop, rotation, flip, invert or adjustment redrew the whole original picture and lost those changes. They are now kept, and palette edits can be undone (one drag in the color panel is one step)
+- **Crop Selection**: every drag starts a new selection. The selection stays on the same pixels when zooming, is cleared when another picture is chosen, and always matches the cropped area
+- **Movie Crossfade**: crossfade and zoom transitions no longer get darker halfway
+- **Dropping Folders**: a folder dropped on the window is now scanned like an opened one
+- **Import Messages**: opening disk images no longer ends with "Loaded 0 image(s)", and unreadable files and disk images are named
+- **Export Errors**: pictures that could not be exported are listed with the reason, also for screensavers and movies. A failed upscale is no longer saved at 1x
+- **Disk Catalog Import**: selected files that are not marked as pictures but can be decoded are now imported, files that are not pictures are named, and progress is shown
+
 ## Version 4.6.1 - 2026-12-10
 
 ### Interface

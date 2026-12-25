@@ -22,10 +22,17 @@ struct ContentView: View {
     @State private var currentCatalog: DiskCatalog? = nil
     @State private var pendingCatalogs: [DiskCatalog] = []  // further disk images waiting for the browser
     @State private var cropMode = false
-    @State private var cropStart: CGPoint?
+    @State private var cropStart: CGPoint?  // in image pixels, so zooming does not move the selection
     @State private var cropEnd: CGPoint?
-    @State private var cropScale: CGFloat = 1.0  // Store the scale used during crop selection
-    typealias UndoEntry = (id: UUID, image: NSImage, type: AppleIIImageType, data: Data?, paletteInfo: PaletteInfo?, modifiedPalette: PaletteInfo?, hasImageModification: Bool)
+    /// One picture as it was before a user action
+    struct UndoEntry {
+        let item: ImageItem
+        let history: ImageHistory?
+    }
+    /// The clean copy and the edits of every changed picture; pictures without an entry are as decoded
+    @State private var imageHistory: [UUID: ImageHistory] = [:]
+    /// The palette color being dragged in the color panel, so one drag is one undo step
+    @State private var lastColorEdit: (itemID: UUID, paletteIndex: Int, colorIndex: Int, time: Date)?
     /// Each element is one user action; a batch transform is a single step holding one entry per image
     @State private var undoStack: [[UndoEntry]] = []
     private let maxUndoSteps = 10
@@ -75,25 +82,7 @@ struct ContentView: View {
 
     /// The picture as it was first decoded, without palette edits or transforms
     private func originalImage(for selected: ImageItem) -> NSImage? {
-        guard let originalData = selected.originalData else { return nil }
-
-        // Re-decode with original palette
-        if let originalPalette = selected.paletteInfo {
-            if let originalImage = PaletteRenderer.rerenderWithPalette(data: originalData, type: selected.type, palette: originalPalette) {
-                return originalImage
-            }
-            // Recolored platforms: undo the palette edits on the clean copy (only valid if not transformed since)
-            if !selected.hasImageModification, let base = selected.paletteEditBase,
-               let restored = PaletteRenderer.remapColors(in: base.image, from: base.palette.primaryPalette, to: originalPalette.primaryPalette) {
-                return restored.image
-            }
-        }
-        // Fallback: re-decode from scratch
-        let result = SHRDecoder.decode(data: originalData, filename: selected.decodeFilename ?? selected.url.lastPathComponent)
-        if let cgImage = result.image {
-            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        }
-        return nil
+        imageHistory[selected.id]?.original ?? selected.image
     }
 
     var filteredImages: [ImageItem] {
@@ -442,8 +431,8 @@ struct ContentView: View {
                                     .onEnded { _ in
                                         // Validate selection size
                                         if let start = cropStart, let end = cropEnd {
-                                            let width = abs(end.x - start.x)
-                                            let height = abs(end.y - start.y)
+                                            let width = abs(end.x - start.x) * effectiveScale
+                                            let height = abs(end.y - start.y) * effectiveScale
                                             if width < 5 || height < 5 {
                                                 clearSelection()
                                             }
@@ -501,6 +490,17 @@ struct ContentView: View {
             }
         }
         .padding(4)
+        // A selection belongs to the picture it was drawn on
+        .onChange(of: selectedImage?.id) { _, _ in clearSelection() }
+        .onChange(of: selectedImage?.image.size) { _, _ in clearSelection() }
+        // Crop works on the current picture, so it must not be drawn on the original
+        .onChange(of: cropMode) { _, isOn in
+            clearSelection()
+            if isOn { showOriginal = false }
+        }
+        .onChange(of: showOriginal) { _, isOn in
+            if isOn { cropMode = false }
+        }
     }
 
     // MARK: - Keyboard and Menu Commands
@@ -589,8 +589,16 @@ struct ContentView: View {
 
         var editedPalette = item.modifiedPalette ?? originalPalette
         editedPalette.updateColor(paletteIndex: paletteIndex, colorIndex: colorIndex, newColor: PaletteColor(nsColor: newColor))
-        applyEditedPalette(editedPalette, successMessage: "Color \(colorIndex) modified - live preview",
-                           unusedMessage: "Color \(colorIndex) is not used in this image")
+
+        // The color panel reports every step of a drag; together they are one undo step
+        let now = Date()
+        let continuesDrag = lastColorEdit.map {
+            $0.itemID == item.id && $0.paletteIndex == paletteIndex && $0.colorIndex == colorIndex && now.timeIntervalSince($0.time) < 1
+        } ?? false
+        if applyEditedPalette(editedPalette, successMessage: "Color \(colorIndex) modified - live preview",
+                              unusedMessage: "Color \(colorIndex) is not used in this image", isNewStep: !continuesDrag) {
+            lastColorEdit = (item.id, paletteIndex, colorIndex, now)
+        }
     }
 
     /// Replaces all palettes at once and redraws once (palette paste and the editor's Reset button)
@@ -611,64 +619,95 @@ struct ContentView: View {
     }
 
     /// Redraws the selected image with an edited palette and stores the palette if that worked
-    private func applyEditedPalette(_ editedPalette: PaletteInfo, successMessage: String, unusedMessage: String) {
-        guard var item = selectedImage,
-              let originalPalette = item.paletteInfo,
-              let originalData = item.originalData else { return }
+    @discardableResult
+    private func applyEditedPalette(_ editedPalette: PaletteInfo, successMessage: String, unusedMessage: String, isNewStep: Bool = true) -> Bool {
+        guard var item = selectedImage, item.paletteInfo != nil, item.originalData != nil else { return false }
 
-        let paletteBeforeEdit = item.modifiedPalette ?? originalPalette
-
-        if let newImage = PaletteRenderer.rerenderWithPalette(data: originalData, type: item.type, palette: editedPalette) {
-            // Platforms with a dedicated renderer: redraw from the original file data
-            item.image = newImage
-            statusMessage = successMessage
-        } else if editedPalette.palettes.count == 1 {
-            // Other single-palette platforms: recolor a clean copy of the picture
-            let base = item.paletteEditBase ?? (image: item.image, palette: paletteBeforeEdit)
-            guard let recolored = PaletteRenderer.remapColors(in: base.image, from: base.palette.primaryPalette, to: editedPalette.primaryPalette) else {
-                statusMessage = "Palette editing is not available for this image"
-                return
-            }
-            item.paletteEditBase = base
-            item.image = recolored.image
-            statusMessage = recolored.changedPixels > 0 ? successMessage : unusedMessage
-        } else {
-            statusMessage = "Palette editing is not available for this image type"
-            return
+        guard let redrawn = redraw(item, with: editedPalette) else {
+            statusMessage = "Palette editing is not available for this image"
+            return false
         }
 
-        item.modifiedPalette = editedPalette
+        if isNewStep { pushUndoStep([undoEntry(for: item)]) }
+        if imageHistory[item.id] == nil { imageHistory[item.id] = ImageHistory(original: item.image) }
 
-        // Update the image item
+        item.image = redrawn.image
+        item.modifiedPalette = editedPalette
+        statusMessage = redrawn.changedPixels == 0 ? unusedMessage : successMessage
+
         if let index = imageItems.firstIndex(where: { $0.id == item.id }) {
             imageItems[index] = item
             selectedImage = imageItems[index]
         }
+        return true
     }
 
-    func resetPaletteModification() {
-        guard var item = selectedImage,
-              let originalData = item.originalData,
-              let originalPalette = item.paletteInfo else { return }
+    /// Draws a picture from its clean copy with the given palette, then repeats its crop, rotations
+    /// and other edits. `changedPixels` is only known for platforms that are recolored.
+    private func redraw(_ item: ImageItem, with palette: PaletteInfo) -> (image: NSImage, changedPixels: Int?)? {
+        guard let data = item.originalData, let originalPalette = item.paletteInfo else { return nil }
+        let history = imageHistory[item.id]
 
-        // Reset modified palette
-        item.modifiedPalette = nil
-
-        // Re-render with original palette to restore original appearance
-        if let originalImage = PaletteRenderer.rerenderWithPalette(data: originalData, type: item.type, palette: originalPalette) {
-            item.image = originalImage
-        } else if let base = item.paletteEditBase,
-                  let restored = PaletteRenderer.remapColors(in: base.image, from: base.palette.primaryPalette, to: originalPalette.primaryPalette) {
-            // Recolored platforms: go back from the clean copy
-            item.image = restored.image
+        var image: NSImage
+        var changedPixels: Int?
+        if let rendered = PaletteRenderer.rerenderWithPalette(data: data, type: item.type, palette: palette) {
+            // Platforms with a dedicated renderer: redraw from the original file data
+            image = rendered
+        } else if palette.palettes.count == 1,
+                  let recolored = PaletteRenderer.remapColors(in: history?.original ?? item.image, from: originalPalette.primaryPalette, to: palette.primaryPalette) {
+            // Other single-palette platforms: recolor the clean copy
+            image = recolored.image
+            changedPixels = recolored.changedPixels
         } else {
-            // Fallback: re-decode from original data
-            let result = SHRDecoder.decode(data: originalData, filename: item.decodeFilename ?? item.url.lastPathComponent)
-            if let cgImage = result.image {
-                item.image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            }
+            return nil
         }
-        item.paletteEditBase = nil
+
+        for edit in history?.edits ?? [] {
+            guard let edited = apply(edit, to: image) else { return nil }
+            image = edited
+        }
+        return (image, changedPixels)
+    }
+
+    private func apply(_ edit: ImageEdit, to image: NSImage) -> NSImage? {
+        switch edit {
+        case .transform(.rotateLeft): return rotateImage(image, clockwise: false)
+        case .transform(.rotateRight): return rotateImage(image, clockwise: true)
+        case .transform(.flipHorizontal): return flipImage(image, horizontal: true)
+        case .transform(.flipVertical): return flipImage(image, horizontal: false)
+        case .transform(.invert): return invertImage(image)
+        case .crop(let rect): return cropImage(image, to: rect)
+        case .adjust(let brightness, let contrast): return image.adjustedImage(brightness: brightness, contrast: contrast)
+        }
+    }
+
+    /// Applies an edit to a picture in the list and remembers it, so palette edits can repeat it.
+    /// The caller pushes the undo step. Returns false if the picture could not be changed.
+    private func commit(_ edit: ImageEdit, to item: ImageItem) -> Bool {
+        guard let index = imageItems.firstIndex(where: { $0.id == item.id }),
+              let newImage = apply(edit, to: item.image) else { return false }
+
+        var history = imageHistory[item.id] ?? ImageHistory(original: item.image)
+        history.edits.append(edit)
+        imageHistory[item.id] = history
+
+        imageItems[index].image = newImage
+        imageItems[index].hasImageModification = true
+        if selectedImage?.id == item.id { selectedImage = imageItems[index] }
+        return true
+    }
+
+    /// Back to the file's own colors; crop, rotation and other edits stay
+    func resetPaletteModification() {
+        guard var item = selectedImage, let originalPalette = item.paletteInfo else { return }
+        guard let redrawn = redraw(item, with: originalPalette) else {
+            statusMessage = "The palette could not be reset"
+            return
+        }
+
+        pushUndoStep([undoEntry(for: item)])
+        item.image = redrawn.image
+        item.modifiedPalette = nil
 
         if let index = imageItems.firstIndex(where: { $0.id == item.id }) {
             imageItems[index] = item
@@ -706,6 +745,7 @@ struct ContentView: View {
             DispatchQueue.global(qos: .userInitiated).async {
                 var totalExported = 0
                 var missingOriginal = 0
+                var failures: [String] = []
                 var usedNames = Set<String>()
 
                 for format in formats {
@@ -723,8 +763,11 @@ struct ContentView: View {
                         let baseName = item.url.deletingPathExtension().lastPathComponent
                         let outputURL = Self.unusedFileURL(in: outputFolderURL, baseName: baseName, fileExtension: fileExtension, usedNames: &usedNames)
 
-                        if self.saveImage(image: item.image, to: outputURL, format: format, scale: scale, originalData: item.originalData) {
+                        do {
+                            try self.saveImage(image: item.image, to: outputURL, format: format, scale: scale, originalData: item.originalData)
                             totalExported += 1
+                        } catch {
+                            failures.append("\(outputURL.lastPathComponent): \(error.localizedDescription)")
                         }
                     }
                 }
@@ -733,7 +776,9 @@ struct ContentView: View {
                     self.isProcessing = false
                     self.exportedCount += totalExported
                     self.statusMessage = "Exported \(totalExported) file(s) to \(outputFolderURL.lastPathComponent)"
+                        + (failures.isEmpty ? "" : ", \(failures.count) failed")
                     self.progressString = ""
+                    self.showExportFailures(failures)
 
                     if missingOriginal > 0 {
                         let alert = NSAlert()
@@ -746,6 +791,22 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    /// Lists the files that could not be written, if there are any
+    private func showExportFailures(_ failures: [String]) {
+        guard !failures.isEmpty else { return }
+        let more = failures.count > 8 ? "\n…and \(failures.count - 8) more" : ""
+        showWarning("\(failures.count) image(s) could not be exported", failures.prefix(8).joined(separator: "\n") + more)
+    }
+
+    private func showWarning(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// Picks a file name that neither exists in the folder nor was used earlier in this export,
@@ -808,6 +869,7 @@ struct ContentView: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             var totalExported = 0
+            var failures: [String] = []
 
             for (index, item) in itemsToExport.enumerated() {
                 DispatchQueue.main.async {
@@ -819,8 +881,11 @@ struct ContentView: View {
                 let filename = "\(String(format: "%03d", index + 1))_\(baseName).png"
                 let outputURL = picturesFolder.appendingPathComponent(filename)
 
-                if self.saveImage(image: item.image, to: outputURL, format: .png, scale: scale) {
+                do {
+                    try self.saveImage(image: item.image, to: outputURL, format: .png, scale: scale)
                     totalExported += 1
+                } catch {
+                    failures.append("\(filename): \(error.localizedDescription)")
                 }
             }
 
@@ -828,7 +893,9 @@ struct ContentView: View {
                 self.isProcessing = false
                 self.exportedCount += totalExported
                 self.statusMessage = "Created screensaver '\(folderName)' with \(totalExported) images"
+                    + (failures.isEmpty ? "" : ", \(failures.count) failed")
                 self.progressString = ""
+                self.showExportFailures(failures)
 
                 // Open System Settings if requested
                 if openSettings {
@@ -889,36 +956,43 @@ struct ContentView: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             // Scale images
-            let scaledImages = itemsToExport.compactMap { item -> CGImage? in
-                guard let cgImage = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-                let newSize = CGSize(width: cgImage.width * settings.scale, height: cgImage.height * settings.scale)
-                return SHRDecoder.scaleCGImage(cgImage, to: newSize)
-            }
-
-            guard !scaledImages.isEmpty else {
-                DispatchQueue.main.async {
-                    self.isProcessing = false
-                    self.statusMessage = "Failed to process images"
+            var scaledImages: [CGImage] = []
+            var failures: [String] = []
+            for item in itemsToExport {
+                if let cgImage = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                   let scaled = SHRDecoder.scaleCGImage(cgImage, to: CGSize(width: cgImage.width * settings.scale, height: cgImage.height * settings.scale)) {
+                    scaledImages.append(scaled)
+                } else {
+                    failures.append("\(item.filename): the picture could not be scaled")
                 }
-                return
             }
 
-            let success = self.createVideoFile(images: scaledImages, outputURL: outputURL, settings: settings)
+            var movieError: String?
+            do {
+                guard !scaledImages.isEmpty else { throw ExportError("None of the pictures could be scaled.") }
+                try self.createVideoFile(images: scaledImages, outputURL: outputURL, settings: settings)
+            } catch {
+                movieError = error.localizedDescription
+            }
 
             DispatchQueue.main.async {
                 self.isProcessing = false
-                if success {
-                    self.statusMessage = "Movie saved: \(outputURL.lastPathComponent)"
-                    NSWorkspace.shared.selectFile(outputURL.path, inFileViewerRootedAtPath: outputURL.deletingLastPathComponent().path)
-                } else {
+                self.progressString = ""
+                if let movieError {
                     self.statusMessage = "Failed to create movie"
+                    self.showWarning("The movie could not be created", movieError)
+                } else {
+                    self.statusMessage = "Movie saved: \(outputURL.lastPathComponent)"
+                        + (failures.isEmpty ? "" : ", \(failures.count) image(s) left out")
+                    NSWorkspace.shared.selectFile(outputURL.path, inFileViewerRootedAtPath: outputURL.deletingLastPathComponent().path)
+                    self.showExportFailures(failures)
                 }
             }
         }
     }
 
-    private func createVideoFile(images: [CGImage], outputURL: URL, settings: MovieExportSettings) -> Bool {
-        guard !images.isEmpty else { return false }
+    private func createVideoFile(images: [CGImage], outputURL: URL, settings: MovieExportSettings) throws {
+        guard !images.isEmpty else { throw ExportError("There are no pictures to export.") }
 
         // Use target resolution size directly
         let outputSize = settings.resolution.size
@@ -927,9 +1001,7 @@ struct ContentView: View {
         try? FileManager.default.removeItem(at: outputURL)
 
         // Create asset writer
-        guard let assetWriter = try? AVAssetWriter(outputURL: outputURL, fileType: settings.format == .mov ? .mov : .mp4) else {
-            return false
-        }
+        let assetWriter = try AVAssetWriter(outputURL: outputURL, fileType: settings.format == .mov ? .mov : .mp4)
 
         // Select codec based on settings
         let codecType: AVVideoCodecType = settings.codec == .hevc ? .hevc : .h264
@@ -968,8 +1040,7 @@ struct ContentView: View {
         assetWriter.add(writerInput)
 
         guard assetWriter.startWriting() else {
-            print("Failed to start writing: \(assetWriter.error?.localizedDescription ?? "unknown")")
-            return false
+            throw assetWriter.error ?? ExportError("The movie file could not be started.")
         }
         assetWriter.startSession(atSourceTime: .zero)
 
@@ -988,11 +1059,18 @@ struct ContentView: View {
             return true
         }
 
-        func abortWriting() -> Bool {
-            print("Movie export failed: \(assetWriter.error?.localizedDescription ?? "unknown")")
+        // Stops the export and removes the unfinished file; returns the reason
+        func abortWriting() -> Error {
+            let reason = assetWriter.error ?? ExportError("Frame \(frameNumber + 1) could not be written.")
             assetWriter.cancelWriting()
-            DispatchQueue.main.async { self.progressString = "" }
-            return false
+            return reason
+        }
+
+        func append(_ image: CGImage?) throws {
+            guard waitUntilReady(), let image,
+                  let pixelBuffer = createPixelBufferFromPool(adaptor: adaptor, image: image, size: outputSize),
+                  adaptor.append(pixelBuffer, withPresentationTime: CMTime(value: frameNumber, timescale: fps)) else { throw abortWriting() }
+            frameNumber += 1
         }
 
         for (index, image) in images.enumerated() {
@@ -1000,15 +1078,7 @@ struct ContentView: View {
             let holdFrames = max(1, framesPerImage - (index < images.count - 1 ? transitionFrameCount : 0))
 
             for _ in 0..<holdFrames {
-                guard waitUntilReady() else { return abortWriting() }
-
-                if let pixelBuffer = createPixelBufferFromPool(adaptor: adaptor, image: image, size: outputSize) {
-                    let presentationTime = CMTime(value: frameNumber, timescale: fps)
-                    if !adaptor.append(pixelBuffer, withPresentationTime: presentationTime) {
-                        print("Failed to append frame \(frameNumber)")
-                    }
-                    frameNumber += 1
-                }
+                try append(image)
             }
 
             // Add transition to next image
@@ -1020,21 +1090,14 @@ struct ContentView: View {
                     : settings.transition
 
                 for t in 1...transitionFrameCount {
-                    guard waitUntilReady() else { return abortWriting() }
-
                     let progress = CGFloat(t) / CGFloat(transitionFrameCount)
-                    if let transitionImage = renderTransitionFrame(
+                    try append(renderTransitionFrame(
                         from: image,
                         to: nextImage,
                         progress: progress,
                         transition: currentTransition,
                         size: outputSize
-                    ),
-                       let pixelBuffer = createPixelBufferFromPool(adaptor: adaptor, image: transitionImage, size: outputSize) {
-                        let presentationTime = CMTime(value: frameNumber, timescale: fps)
-                        adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
-                        frameNumber += 1
-                    }
+                    ))
                 }
             }
 
@@ -1051,11 +1114,9 @@ struct ContentView: View {
         }
         semaphore.wait()
 
-        DispatchQueue.main.async {
-            self.progressString = ""
+        guard assetWriter.status == .completed else {
+            throw assetWriter.error ?? ExportError("The movie file could not be finished.")
         }
-
-        return assetWriter.status == .completed
     }
 
     private func createPixelBufferFromPool(adaptor: AVAssetWriterInputPixelBufferAdaptor, image: CGImage, size: CGSize) -> CVPixelBuffer? {
@@ -1127,22 +1188,26 @@ struct ContentView: View {
         let scaledSize2 = CGSize(width: image2Size.width * scale2, height: image2Size.height * scale2)
         let origin2 = CGPoint(x: (size.width - scaledSize2.width) / 2, y: (size.height - scaledSize2.height) / 2)
 
+        // Fades between the two pictures. Their shares are added up, so the brightness stays the same;
+        // drawing them over each other would lose up to a quarter of it halfway.
+        func blend(_ rect1: CGRect, _ rect2: CGRect) {
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(origin: .zero, size: size))
+            context.setAlpha(1 - progress)
+            context.draw(image1, in: rect1)
+            context.setBlendMode(.plusLighter)
+            context.setAlpha(progress)
+            context.draw(image2, in: rect2)
+        }
+
         switch transition {
         case .none, .random:
             // .none should not happen, .random is resolved before calling this function
             // Fallback to crossfade
-            context.setAlpha(1 - progress)
-            context.draw(image1, in: CGRect(origin: origin1, size: scaledSize1))
-            context.setAlpha(progress)
-            context.draw(image2, in: CGRect(origin: origin2, size: scaledSize2))
+            blend(CGRect(origin: origin1, size: scaledSize1), CGRect(origin: origin2, size: scaledSize2))
 
         case .crossfade:
-            // Draw first image fading out
-            context.setAlpha(1 - progress)
-            context.draw(image1, in: CGRect(origin: origin1, size: scaledSize1))
-            // Draw second image fading in
-            context.setAlpha(progress)
-            context.draw(image2, in: CGRect(origin: origin2, size: scaledSize2))
+            blend(CGRect(origin: origin1, size: scaledSize1), CGRect(origin: origin2, size: scaledSize2))
 
         case .fadeBlack:
             // First half: fade to black
@@ -1203,10 +1268,7 @@ struct ContentView: View {
                 x: (size.width - zoomedSize1.width) / 2,
                 y: (size.height - zoomedSize1.height) / 2
             )
-            context.setAlpha(1 - progress)
-            context.draw(image1, in: CGRect(origin: zoomedOrigin1, size: zoomedSize1))
-            context.setAlpha(progress)
-            context.draw(image2, in: CGRect(origin: origin2, size: scaledSize2))
+            blend(CGRect(origin: zoomedOrigin1, size: zoomedSize1), CGRect(origin: origin2, size: scaledSize2))
 
         case .zoomOut:
             // Old image shrinks and fades out
@@ -1216,10 +1278,7 @@ struct ContentView: View {
                 x: (size.width - zoomedSize1.width) / 2,
                 y: (size.height - zoomedSize1.height) / 2
             )
-            context.setAlpha(1 - progress)
-            context.draw(image1, in: CGRect(origin: zoomedOrigin1, size: zoomedSize1))
-            context.setAlpha(progress)
-            context.draw(image2, in: CGRect(origin: origin2, size: scaledSize2))
+            blend(CGRect(origin: zoomedOrigin1, size: zoomedSize1), CGRect(origin: origin2, size: scaledSize2))
         }
 
         return context.makeImage()
@@ -1228,9 +1287,17 @@ struct ContentView: View {
     // MARK: - File Handling
     
     func importCatalogEntries(_ entries: [DiskCatalogEntry]) {
+        let files = entries.filter { !$0.isDirectory }
+        guard !files.isEmpty else {
+            statusMessage = "Only folders were selected - open a folder and select the pictures in it"
+            return
+        }
+        isProcessing = true; statusMessage = "Importing \(files.count) file(s)..."
         DispatchQueue.global(qos: .userInitiated).async {
             var newItems: [ImageItem] = []
-            for entry in entries {
+            var skipped: [String] = []
+            for (index, entry) in files.enumerated() {
+                DispatchQueue.main.async { self.progressString = "Importing \(index + 1) of \(files.count): \(entry.name)" }
                 // Check if the entry already has a specific platform type (e.g., AmstradCPC from DSK reader)
                 var finalType: AppleIIImageType = entry.imageType
                 var cgImage: CGImage? = nil
@@ -1277,7 +1344,8 @@ struct ContentView: View {
                     finalType = decodeResult.type
                 }
 
-                if entry.isImage, let image = cgImage {
+                // The user picked these files, so anything that decodes is imported, marked as a picture or not
+                if finalType.isKnown, let image = cgImage {
                     let url = URL(fileURLWithPath: "/catalog/\(entry.name)")
                     let nsImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
                     // Extract palette info
@@ -1285,33 +1353,45 @@ struct ContentView: View {
                     var newItem = ImageItem(url: url, image: nsImage, type: finalType, originalData: entry.data, paletteInfo: paletteInfo)
                     newItem.decodeFilename = decodeFilename
                     newItems.append(newItem)
+                } else {
+                    skipped.append(entry.name)
                 }
             }
             DispatchQueue.main.async {
                 self.imageItems.append(contentsOf: newItems)
                 if !newItems.isEmpty { self.showBrowser = true; if self.selectedImage == nil { self.selectedImage = newItems.first } }
+                self.isProcessing = false; self.progressString = ""
                 self.statusMessage = "Imported \(newItems.count) image(s) from catalog"
+                    + (skipped.isEmpty ? "" : " - not a picture: \(Self.shortList(skipped))")
             }
         }
     }
     
-    /// Shows a disk catalog, or queues it if another disk's browser is already open
-    func presentCatalog(_ catalog: DiskCatalog) {
-        let maxQueued = 20
+    private static let maxQueuedCatalogs = 20
+
+    /// Shows a disk catalog, or queues it if another disk's browser is already open.
+    /// Returns false if the queue is full.
+    func presentCatalog(_ catalog: DiskCatalog) -> Bool {
         if showCatalogBrowser {
-            if pendingCatalogs.count < maxQueued {
-                pendingCatalogs.append(catalog)
-                statusMessage = "\(pendingCatalogs.count) more disk image(s) waiting - they open after this one"
-            } else {
-                statusMessage = "Too many disk images at once - \(catalog.diskName) was skipped, open it separately"
-            }
+            guard pendingCatalogs.count < Self.maxQueuedCatalogs else { return false }
+            pendingCatalogs.append(catalog)
         } else {
             currentCatalog = catalog
             showCatalogBrowser = true
         }
+        return true
+    }
+
+    /// "A, B, C and 4 more"
+    private static func shortList(_ names: [String]) -> String {
+        names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " and \(names.count - 3) more" : "")
     }
 
     func deleteSelectedImages() {
+        defer {
+            let remaining = Set(imageItems.map { $0.id })
+            imageHistory = imageHistory.filter { remaining.contains($0.key) }
+        }
         // Where the current image sits in the browser, so the selection can stay in that spot
         let visibleBefore = filteredImages
         let currentIndex = selectedImage.flatMap { current in visibleBefore.firstIndex { $0.id == current.id } }
@@ -1361,116 +1441,166 @@ struct ContentView: View {
         }
     }
     
+    /// Something to import: a file or folder on disk, or data dropped without a file (from a browser)
+    enum ImportSource {
+        case file(URL)
+        case data(Data, name: String)
+    }
+
     func loadDroppedFiles(_ providers: [NSItemProvider]) {
         isProcessing = true; statusMessage = "Loading dropped files..."
-        var filesToProcess: [(data: Data, name: String, url: URL?)] = []
-        let filesLock = NSLock()  // provider callbacks arrive on arbitrary threads
+        var sources = [ImportSource?](repeating: nil, count: providers.count)
+        let sourcesLock = NSLock()  // provider callbacks arrive on arbitrary threads
         let dispatchGroup = DispatchGroup()
-        
+
         for (index, provider) in providers.enumerated() {
             dispatchGroup.enter()
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { url, error in
-                if let url = url, let data = try? Data(contentsOf: url) {
-                    filesLock.lock()
-                    filesToProcess.append((data: data, name: url.lastPathComponent, url: url))
-                    filesLock.unlock()
-                    dispatchGroup.leave()
-                } else {
-                    guard let typeIdentifier = provider.registeredTypeIdentifiers.first else { dispatchGroup.leave(); return }
-                    provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, error in
-                        defer { dispatchGroup.leave() }
-                        if let data = data {
-                            filesLock.lock()
-                            filesToProcess.append((data: data, name: "dropped_file_\(index).\(typeIdentifier.split(separator: ".").last ?? "bin")", url: nil))
-                            filesLock.unlock()
-                        }
+            let finish = { (source: ImportSource?) in
+                sourcesLock.lock()
+                sources[index] = source
+                sourcesLock.unlock()
+                dispatchGroup.leave()
+            }
+
+            // Files and folders from the Finder come with their address. Folders have no data of
+            // their own, so asking for that first would lose them.
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    if let url, url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) {
+                        finish(.file((url as NSURL).filePathURL ?? url))
+                    } else {
+                        Self.loadDroppedData(provider, index: index, completion: finish)
                     }
                 }
+            } else {
+                Self.loadDroppedData(provider, index: index, completion: finish)
             }
         }
-        
+
         dispatchGroup.notify(queue: .main) {
-            if filesToProcess.isEmpty { self.isProcessing = false; self.statusMessage = "No files received"; return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                var newItems: [ImageItem] = []; var successCount = 0
-                for (fileIndex, file) in filesToProcess.enumerated() {
-                    DispatchQueue.main.async { self.progressString = "Processing \(fileIndex + 1) of \(filesToProcess.count): \(file.name)" }
-                    let data = file.data; let fileName = file.name
-                    let isPNG = data.count >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
-                    let isJPEG = data.count >= 2 && data[0] == 0xFF && data[1] == 0xD8
-                    let isGIF = data.count >= 6 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46
-                    let isBMP = data.count >= 2 && data[0] == 0x42 && data[1] == 0x4D
-                    let isPCX = data.count >= 128 && data[0] == 0x0A
-                    let isModernImage = isPNG || isJPEG || isGIF || isBMP || isPCX
-                    
-                    // Check for disk images by file extension only
-                    let possibleDiskImage = !isModernImage && (
-                        fileName.lowercased().hasSuffix(".po") ||
-                        fileName.lowercased().hasSuffix(".do") ||
-                        fileName.lowercased().hasSuffix(".dsk") ||
-                        fileName.lowercased().hasSuffix(".2mg") ||
-                        fileName.lowercased().hasSuffix(".hdv") ||
-                        fileName.lowercased().hasSuffix(".img") ||
-                        fileName.lowercased().hasSuffix(".d64") ||
-                        fileName.lowercased().hasSuffix(".d71") ||
-                        fileName.lowercased().hasSuffix(".d81") ||
-                        fileName.lowercased().hasSuffix(".adf") ||
-                        fileName.lowercased().hasSuffix(".st") ||
-                        fileName.lowercased().hasSuffix(".atr") ||
-                        fileName.lowercased().hasSuffix(".ssd") ||
-                        fileName.lowercased().hasSuffix(".dsd") ||
-                        fileName.lowercased().hasSuffix(".trd")
-                    )
-                    var processedAsDiskImage = false
-                    
-                    if possibleDiskImage {
-                        if let catalog = DiskImageReader.readDiskCatalog(data: data, filename: fileName) {
-                            DispatchQueue.main.async { self.presentCatalog(catalog); self.isProcessing = false }
-                            continue
-                        }
-                        DispatchQueue.main.async { self.statusMessage = "Could not read disk image: \(fileName)" }
-                        processedAsDiskImage = true
-                    }
-                    
-                    if !processedAsDiskImage {
-                        let result = SHRDecoder.decode(data: data, filename: fileName)
-                        if let cgImage = result.image, result.type.isKnown {
-                            let fileURL = file.url ?? URL(fileURLWithPath: "/\(fileName)")
-                            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                            let paletteInfo = PaletteExtractor.extractPalette(from: data, type: result.type, filename: fileName)
-                            newItems.append(ImageItem(url: fileURL, image: nsImage, type: result.type, originalData: data, paletteInfo: paletteInfo)); successCount += 1
-                        }
-                    }
-                }
-                DispatchQueue.main.async {
-                    self.imageItems.append(contentsOf: newItems); self.isProcessing = false
-                    if successCount > 0 { self.statusMessage = "Loaded \(successCount) image(s) from \(filesToProcess.count) file(s)"; self.showBrowser = true; if self.selectedImage == nil { self.selectedImage = newItems.first } }
-                    else { self.statusMessage = "No valid images found" }
-                    self.progressString = ""
-                }
+            let received = sources.compactMap { $0 }
+            if received.isEmpty { self.isProcessing = false; self.statusMessage = "No files received"; return }
+            self.importSources(received)
+        }
+    }
+
+    /// Reads the contents of a dropped item that has no usable file address
+    private static func loadDroppedData(_ provider: NSItemProvider, index: Int, completion: @escaping (ImportSource?) -> Void) {
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.data.identifier) { url, _ in
+            // The file is only there until this callback returns
+            if let url, let data = try? Data(contentsOf: url) {
+                completion(.data(data, name: url.lastPathComponent))
+                return
+            }
+            guard let typeIdentifier = provider.registeredTypeIdentifiers.first else { completion(nil); return }
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                completion(data.map { .data($0, name: "dropped_file_\(index).\(typeIdentifier.split(separator: ".").last ?? "bin")") })
             }
         }
     }
-    
+
     func processFilesAndFolders(urls: [URL]) {
-        guard !urls.isEmpty else { isProcessing = false; return }
+        importSources(urls.map { .file($0) })
+    }
+
+    private static let diskImageExtensions: Set<String> = ["po", "do", "dsk", "2mg", "hdv", "img", "d64", "d71", "d81",
+                                                           "adf", "st", "atr", "ssd", "dsd", "trd"]
+
+    /// Imports files, the contents of folders, and dropped data. Pictures go to the browser, disk
+    /// images open their catalogs once everything is read.
+    func importSources(_ requested: [ImportSource]) {
+        guard !requested.isEmpty else { isProcessing = false; return }
         isProcessing = true; statusMessage = "Scanning files and folders..."
         DispatchQueue.global(qos: .userInitiated).async {
-            var allFileURLs: [URL] = []
-            for url in urls {
+            var sources: [ImportSource] = []
+            for source in requested {
                 var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
-                    if isDirectory.boolValue { if let files = self.scanFolder(url: url) { allFileURLs.append(contentsOf: files) } }
-                    else { allFileURLs.append(url) }
+                if case .file(let url) = source, FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                    sources += (self.scanFolder(url: url) ?? []).map { .file($0) }
+                } else {
+                    sources.append(source)
                 }
             }
+
+            var newItems: [ImageItem] = []
+            var catalogs: [DiskCatalog] = []
+            var unreadable: [String] = []       // files that could not be read at all
+            var unreadableDisks: [String] = []  // disk images without a catalog we know
+            var disksNotOpened = 0
+
+            for (index, source) in sources.enumerated() {
+                let name: String
+                var data: Data?
+                var url: URL
+                switch source {
+                case .file(let fileURL):
+                    name = fileURL.lastPathComponent; url = fileURL
+                case .data(let dropped, let droppedName):
+                    name = droppedName; url = URL(fileURLWithPath: "/\(droppedName)"); data = dropped
+                }
+                DispatchQueue.main.async { self.progressString = "Processing \(index + 1) of \(sources.count): \(name)" }
+
+                let isDiskImage = Self.diskImageExtensions.contains(url.pathExtension.lowercased())
+                if isDiskImage && catalogs.count > Self.maxQueuedCatalogs {
+                    disksNotOpened += 1  // more than the browser queue holds, so do not even read it
+                    continue
+                }
+                if data == nil { data = try? Data(contentsOf: url) }
+                guard let data else { unreadable.append(name); continue }
+
+                if isDiskImage {
+                    if let catalog = DiskImageReader.readDiskCatalog(data: data, filename: name) {
+                        catalogs.append(catalog)
+                        continue
+                    }
+                    if !Self.hasPictureSignature(data) {
+                        unreadableDisks.append(name)
+                        continue
+                    }
+                }
+
+                let result = SHRDecoder.decode(data: data, filename: name)
+                if let cgImage = result.image, result.type.isKnown {
+                    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    let paletteInfo = PaletteExtractor.extractPalette(from: data, type: result.type, filename: name)
+                    newItems.append(ImageItem(url: url, image: nsImage, type: result.type, originalData: data, paletteInfo: paletteInfo))
+                }
+            }
+
             DispatchQueue.main.async {
-                if allFileURLs.isEmpty { self.isProcessing = false; self.statusMessage = "No files found"; self.progressString = "" }
-                else { self.processFiles(urls: allFileURLs) }
+                self.isProcessing = false; self.progressString = ""
+                self.imageItems.append(contentsOf: newItems)
+                if !newItems.isEmpty { self.showBrowser = true; if self.selectedImage == nil { self.selectedImage = newItems.first } }
+
+                var disksOpened = 0
+                for catalog in catalogs {
+                    if self.presentCatalog(catalog) { disksOpened += 1 } else { disksNotOpened += 1 }
+                }
+
+                // One message for everything that happened
+                var parts: [String] = []
+                if sources.isEmpty {
+                    parts.append("No files found")
+                } else if !newItems.isEmpty {
+                    parts.append("Loaded \(newItems.count) image(s) from \(sources.count) file(s)")
+                } else if disksOpened == 0 && unreadable.isEmpty && unreadableDisks.isEmpty {
+                    parts.append("No pictures found in \(sources.count) file(s)")
+                }
+                if disksOpened > 0 { parts.append(disksOpened == 1 ? "Opened 1 disk image" : "Opened \(disksOpened) disk images, one after the other") }
+                if disksNotOpened > 0 { parts.append("Too many disk images at once, \(disksNotOpened) skipped") }
+                if !unreadableDisks.isEmpty { parts.append("Could not read disk image: \(Self.shortList(unreadableDisks))") }
+                if !unreadable.isEmpty { parts.append("Could not read file: \(Self.shortList(unreadable))") }
+                self.statusMessage = parts.joined(separator: " - ")
             }
         }
     }
-    
+
+    /// PNG, JPEG, GIF or BMP, whatever the file is called
+    private static func hasPictureSignature(_ data: Data) -> Bool {
+        let start = [UInt8](data.prefix(4))
+        return [[0x89, 0x50, 0x4E, 0x47], [0xFF, 0xD8], [0x47, 0x49, 0x46], [0x42, 0x4D]].contains { start.starts(with: $0) }
+    }
+
     func scanFolder(url: URL) -> [URL]? {
         var fileURLs: [URL] = []
         guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
@@ -1482,62 +1612,29 @@ struct ContentView: View {
         return fileURLs
     }
     
-    func processFiles(urls: [URL]) {
-        guard !urls.isEmpty else { isProcessing = false; return }
-        isProcessing = true; statusMessage = "Processing \(urls.count) file(s)..."
-        DispatchQueue.global(qos: .userInitiated).async {
-            var newItems: [ImageItem] = []; var successCount = 0
-            for (index, url) in urls.enumerated() {
-                DispatchQueue.main.async { self.progressString = "Processing \(index + 1) of \(urls.count): \(url.lastPathComponent)" }
-                guard let data = try? Data(contentsOf: url) else { continue }
-                let fileExtension = url.pathExtension.lowercased()
-                if fileExtension == "2mg" || fileExtension == "dsk" || fileExtension == "hdv" || fileExtension == "po" || fileExtension == "do" || fileExtension == "img" || fileExtension == "d64" || fileExtension == "d71" || fileExtension == "d81" || fileExtension == "adf" || fileExtension == "st" || fileExtension == "atr" || fileExtension == "ssd" || fileExtension == "dsd" || fileExtension == "trd" {
-                    if let catalog = DiskImageReader.readDiskCatalog(data: data, filename: url.lastPathComponent) {
-                        DispatchQueue.main.async { self.presentCatalog(catalog); self.isProcessing = false }
-                        continue
-                    }
-                    DispatchQueue.main.async { self.statusMessage = "Could not read disk image: \(url.lastPathComponent)" }
-                } else {
-                    let result = SHRDecoder.decode(data: data, filename: url.lastPathComponent)
-                    if let cgImage = result.image, result.type.isKnown {
-                        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                        let paletteInfo = PaletteExtractor.extractPalette(from: data, type: result.type, filename: url.lastPathComponent)
-                        newItems.append(ImageItem(url: url, image: nsImage, type: result.type, originalData: data, paletteInfo: paletteInfo)); successCount += 1
-                    }
-                }
-            }
-            DispatchQueue.main.async {
-                self.imageItems.append(contentsOf: newItems); self.isProcessing = false
-                self.statusMessage = "Loaded \(successCount) image(s) from \(urls.count) file(s)"; self.progressString = ""
-                if !newItems.isEmpty { self.showBrowser = true; if self.selectedImage == nil { self.selectedImage = newItems.first } }
-            }
-        }
-    }
-    
     // MARK: - Export Functions
     
     /// Writes one image. Safe to call off the main thread: it reads no view state.
-    func saveImage(image: NSImage, to outputURL: URL, format: ExportFormat, scale: Int, originalData: Data? = nil) -> Bool {
+    func saveImage(image: NSImage, to outputURL: URL, format: ExportFormat, scale: Int, originalData: Data? = nil) throws {
         // For "Original" format, save the original data directly
         if format == .original {
-            guard let data = originalData else { return false }
-            do {
-                try data.write(to: outputURL)
-                return true
-            } catch {
-                return false
-            }
+            guard let data = originalData else { throw ExportError("The original file data is not available.") }
+            try data.write(to: outputURL)
+            return
         }
 
         // For other formats: convert the image
         var finalImage = image
         if scale > 1 {
-            if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil), let upscaled = SHRDecoder.upscaleCGImage(cgImage, factor: scale) {
-                finalImage = NSImage(cgImage: upscaled, size: NSSize(width: upscaled.width, height: upscaled.height))
+            guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil), let upscaled = SHRDecoder.upscaleCGImage(cgImage, factor: scale) else {
+                throw ExportError("The picture could not be scaled to \(scale)x.")
             }
+            finalImage = NSImage(cgImage: upscaled, size: NSSize(width: upscaled.width, height: upscaled.height))
         }
-        guard let tiffData = finalImage.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiffData) else { return false }
-        
+        guard let tiffData = finalImage.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiffData) else {
+            throw ExportError("The picture could not be converted.")
+        }
+
         var outputData: Data? = nil
         switch format {
         case .png: outputData = bitmap.representation(using: .png, properties: [:])
@@ -1547,12 +1644,12 @@ struct ContentView: View {
         case .heic:
             if let cgImage = finalImage.cgImage(forProposedRect: nil, context: nil, hints: nil) { outputData = HEICConverter.convert(cgImage: cgImage) }
         case .original:
-            return false // handled above
+            break // handled above
         }
-        guard let finalData = outputData else { return false }
-        do { try finalData.write(to: outputURL); return true } catch { return false }
+        guard let finalData = outputData else { throw ExportError("The picture could not be converted to \(format.rawValue).") }
+        try finalData.write(to: outputURL)
     }
-    
+
     // MARK: - Crop Tool Functions
     
     func clearSelection() {
@@ -1561,25 +1658,17 @@ struct ContentView: View {
     }
     
     func handleCropDrag(value: DragGesture.Value, imageSize: CGSize, scale: CGFloat) {
-        // Get coordinates relative to the image
-        let location = value.location
-        let startLocation = value.startLocation
-
-        // Store the scale being used for this crop selection
-        cropScale = scale
-
-        // Clamp to image bounds using the actual display scale
-        func clamp(_ point: CGPoint) -> CGPoint {
+        // View position to image pixels, kept inside the image
+        func imagePoint(_ point: CGPoint) -> CGPoint {
             CGPoint(
-                x: max(0, min(point.x, imageSize.width * scale)),
-                y: max(0, min(point.y, imageSize.height * scale))
+                x: max(0, min(point.x / scale, imageSize.width)),
+                y: max(0, min(point.y / scale, imageSize.height))
             )
         }
 
-        if cropStart == nil {
-            cropStart = clamp(startLocation)
-        }
-        cropEnd = clamp(location)
+        // Every drag starts a new selection
+        cropStart = imagePoint(value.startLocation)
+        cropEnd = imagePoint(value.location)
     }
     
     func copySelectedArea() {
@@ -1587,7 +1676,7 @@ struct ContentView: View {
               let start = cropStart,
               let end = cropEnd else { return }
         
-        if let cropped = cropImageToRect(image: selectedImg.image, start: start, end: end) {
+        if let cropped = cropImage(selectedImg.image, to: cropPixelRect(from: start, to: end)) {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.writeObjects([cropped])
@@ -1596,58 +1685,29 @@ struct ContentView: View {
     }
     
     func cropToSelection() {
-        guard let selectedImg = selectedImage,
-              let start = cropStart,
-              let end = cropEnd else { 
-            return 
-        }
-        
-        if let cropped = cropImageToRect(image: selectedImg.image, start: start, end: end) {
-            // Replace image in list
-            if let index = imageItems.firstIndex(where: { $0.id == selectedImg.id }) {
-                guard let cgImage = cropped.cgImage(forProposedRect: nil, context: nil, hints: nil) else { 
-                    return 
-                }
-                
-                // Save current state to undo stack
-                let undoItem = (
-                    id: selectedImg.id,
-                    image: selectedImg.image,
-                    type: selectedImg.type,
-                    data: selectedImg.originalData,
-                    paletteInfo: selectedImg.paletteInfo,
-                    modifiedPalette: selectedImg.modifiedPalette,
-                    hasImageModification: selectedImg.hasImageModification
-                )
-                pushUndoStep([undoItem])
-                
-                let newImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        guard let item = selectedImage, let start = cropStart, let end = cropEnd else { return }
 
-                // Keep the same ID! Preserve originalData for Original toggle
-                var croppedItem = ImageItem(
-                    id: selectedImg.id,
-                    url: selectedImg.url,
-                    image: newImage,
-                    type: selectedImg.type,
-                    originalData: selectedImg.originalData,  // Preserve original data
-                    paletteInfo: selectedImg.paletteInfo,
-                    hasImageModification: true  // Mark as modified
-                )
-                croppedItem.modifiedPalette = selectedImg.modifiedPalette
-                croppedItem.decodeFilename = selectedImg.decodeFilename
-                imageItems[index] = croppedItem
-                
-                selectedImage = imageItems[index]
-                statusMessage = "Image cropped to \(Int(cropped.size.width))×\(Int(cropped.size.height)) (⌘Z to undo)"
-                
-                // Exit crop mode
-                cropMode = false
-                clearSelection()
-            }
+        let undo = undoEntry(for: item)
+        guard commit(.crop(cropPixelRect(from: start, to: end)), to: item) else {
+            statusMessage = "This image could not be cropped"
+            return
         }
+        pushUndoStep([undo])
+
+        let size = selectedImage?.image.size ?? .zero
+        statusMessage = "Image cropped to \(Int(size.width))×\(Int(size.height)) (⌘Z to undo)"
+
+        // Exit crop mode
+        cropMode = false
+        clearSelection()
     }
     
+    private func undoEntry(for item: ImageItem) -> UndoEntry {
+        UndoEntry(item: item, history: imageHistory[item.id])
+    }
+
     private func pushUndoStep(_ step: [UndoEntry]) {
+        lastColorEdit = nil
         undoStack.append(step)
         while undoStack.count > maxUndoSteps {
             undoStack.removeFirst()
@@ -1656,6 +1716,7 @@ struct ContentView: View {
     }
 
     func undoLastAction() {
+        lastColorEdit = nil
         guard let lastStep = undoStack.popLast() else {
             statusMessage = "Nothing to undo"
             appState.setCanUndo(false)
@@ -1665,23 +1726,12 @@ struct ContentView: View {
         var restoredCount = 0
         for lastAction in lastStep {
             // Find and restore the image (it may have been deleted since)
-            guard let index = imageItems.firstIndex(where: { $0.id == lastAction.id }) else { continue }
+            guard let index = imageItems.firstIndex(where: { $0.id == lastAction.item.id }) else { continue }
 
-            // Keep the same ID!
-            var restoredItem = ImageItem(
-                id: lastAction.id,
-                url: imageItems[index].url,
-                image: lastAction.image,
-                type: lastAction.type,
-                originalData: lastAction.data,
-                paletteInfo: lastAction.paletteInfo,
-                hasImageModification: lastAction.hasImageModification
-            )
-            restoredItem.modifiedPalette = lastAction.modifiedPalette
-            restoredItem.decodeFilename = imageItems[index].decodeFilename
-            imageItems[index] = restoredItem
+            imageItems[index] = lastAction.item
+            imageHistory[lastAction.item.id] = lastAction.history
 
-            if selectedImage?.id == lastAction.id {
+            if selectedImage?.id == lastAction.item.id {
                 selectedImage = imageItems[index]
             }
             restoredCount += 1
@@ -1789,53 +1839,9 @@ struct ContentView: View {
         var undoStep: [UndoEntry] = []
 
         for item in itemsToTransform {
-            guard let index = imageItems.firstIndex(where: { $0.id == item.id }) else { continue }
-
-            // Save to undo stack before transforming
-            let undoItem = (
-                id: item.id,
-                image: item.image,
-                type: item.type,
-                data: item.originalData,
-                paletteInfo: item.paletteInfo,
-                modifiedPalette: item.modifiedPalette,
-                hasImageModification: item.hasImageModification
-            )
-            // Apply the transform
-            var transformedImage: NSImage?
-            switch transform {
-            case .rotateLeft:
-                transformedImage = rotateImage(item.image, clockwise: false)
-            case .rotateRight:
-                transformedImage = rotateImage(item.image, clockwise: true)
-            case .flipHorizontal:
-                transformedImage = flipImage(item.image, horizontal: true)
-            case .flipVertical:
-                transformedImage = flipImage(item.image, horizontal: false)
-            case .invert:
-                transformedImage = invertImage(item.image)
-            }
-
-            guard let newImage = transformedImage else { continue }
-            undoStep.append(undoItem)  // only images that actually changed
-
-            // Update the image item - preserve originalData so Original toggle works
-            var updatedItem = ImageItem(
-                id: item.id,
-                url: item.url,
-                image: newImage,
-                type: item.type,
-                originalData: item.originalData,  // Preserve original data for Original toggle
-                paletteInfo: item.paletteInfo,
-                hasImageModification: true  // Mark as modified
-            )
-            updatedItem.modifiedPalette = item.modifiedPalette
-            updatedItem.decodeFilename = item.decodeFilename
-            imageItems[index] = updatedItem
-
-            // Update selected image if it was the one transformed
-            if selectedImage?.id == item.id {
-                selectedImage = updatedItem
+            let undo = undoEntry(for: item)
+            if commit(.transform(transform), to: item) {
+                undoStep.append(undo)  // only images that actually changed
             }
         }
 
@@ -1930,38 +1936,12 @@ struct ContentView: View {
             return
         }
 
-        // Apply adjustments
-        if let adjustedImage = current.image.adjustedImage(
-            brightness: currentAdjustments.brightness,
-            contrast: currentAdjustments.contrast
-        ) {
-            pushUndoStep([(
-                id: current.id,
-                image: current.image,
-                type: current.type,
-                data: current.originalData,
-                paletteInfo: current.paletteInfo,
-                modifiedPalette: current.modifiedPalette,
-                hasImageModification: current.hasImageModification
-            )])
-
-            // Update the image item - preserve originalData so Original toggle works
-            if let index = imageItems.firstIndex(where: { $0.id == current.id }) {
-                var newItem = ImageItem(
-                    id: current.id,
-                    url: current.url,
-                    image: adjustedImage,
-                    type: current.type,
-                    originalData: current.originalData,  // Preserve original data for Original toggle
-                    paletteInfo: current.paletteInfo,
-                    hasImageModification: true  // Mark as modified
-                )
-                newItem.modifiedPalette = current.modifiedPalette
-                newItem.decodeFilename = current.decodeFilename
-                imageItems[index] = newItem
-                selectedImage = imageItems[index]
-            }
+        let undo = undoEntry(for: current)
+        if commit(.adjust(brightness: currentAdjustments.brightness, contrast: currentAdjustments.contrast), to: current) {
+            pushUndoStep([undo])
             statusMessage = "Adjustments applied"
+        } else {
+            statusMessage = "This image could not be adjusted"
         }
 
         // Reset state
@@ -1974,34 +1954,40 @@ struct ContentView: View {
         currentAdjustments = ImageAdjustments()
     }
 
-    func cropImageToRect(image: NSImage, start: CGPoint, end: CGPoint) -> NSImage? {
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    private func cropImage(_ image: NSImage, to rect: CGRect) -> NSImage? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let cropped = cgImage.cropping(to: rect) else {
             return nil
         }
-
-        // Convert from view coordinates to image coordinates using the stored crop scale
-        let scale = cropScale > 0 ? cropScale : 1.0
-        let x1 = min(start.x, end.x) / scale
-        let y1 = min(start.y, end.y) / scale
-        let x2 = max(start.x, end.x) / scale
-        let y2 = max(start.y, end.y) / scale
-
-        let cropRect = CGRect(
-            x: x1,
-            y: y1,
-            width: x2 - x1,
-            height: y2 - y1
-        )
-
-        guard let croppedCGImage = cgImage.cropping(to: cropRect) else {
-            return nil
-        }
-
-        return NSImage(cgImage: croppedCGImage, size: NSSize(
-            width: croppedCGImage.width,
-            height: croppedCGImage.height
-        ))
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
     }
+}
+
+// MARK: - Image Edits
+
+/// A change to a picture that can be repeated on a freshly drawn copy
+enum ImageEdit {
+    case transform(ContentView.TransformType)
+    case crop(CGRect)
+    case adjust(brightness: Double, contrast: Double)
+}
+
+/// A changed picture's clean copy (as decoded, with the file's own colors) and the edits made since
+struct ImageHistory {
+    let original: NSImage
+    var edits: [ImageEdit] = []
+}
+
+/// Why an export failed, in words for the user
+struct ExportError: LocalizedError {
+    let errorDescription: String?
+    init(_ text: String) { errorDescription = text }
+}
+
+/// The whole pixels a crop selection touches; the frame on screen and the crop both use it
+func cropPixelRect(from start: CGPoint, to end: CGPoint) -> CGRect {
+    CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+           width: abs(end.x - start.x), height: abs(end.y - start.y)).integral
 }
 
 // MARK: - Display Image Cache
@@ -2027,14 +2013,12 @@ struct CropOverlayView: View {
     @Binding var cropStart: CGPoint?
     @Binding var cropEnd: CGPoint?
     
+    /// The selection in view coordinates
     var selectionRect: CGRect? {
         guard let start = cropStart, let end = cropEnd else { return nil }
-        return CGRect(
-            x: min(start.x, end.x),
-            y: min(start.y, end.y),
-            width: abs(end.x - start.x),
-            height: abs(end.y - start.y)
-        )
+        let rect = cropPixelRect(from: start, to: end)
+        return CGRect(x: rect.minX * imageScale, y: rect.minY * imageScale,
+                      width: rect.width * imageScale, height: rect.height * imageScale)
     }
     
     var body: some View {
@@ -2057,8 +2041,8 @@ struct CropOverlayView: View {
                     .position(x: rect.midX, y: rect.midY)
                 
                 // Selection info with better contrast
-                let pixelWidth = Int(rect.width / imageScale)
-                let pixelHeight = Int(rect.height / imageScale)
+                let pixelWidth = Int((rect.width / imageScale).rounded())
+                let pixelHeight = Int((rect.height / imageScale).rounded())
                 Text("\(pixelWidth)×\(pixelHeight)")
                     .font(.system(.caption, design: .monospaced))
                     .fontWeight(.semibold)
