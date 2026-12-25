@@ -80,6 +80,19 @@ class SHRDecoder {
             if result.image != nil { return result }
         }
 
+        // Plus/4 Botticelli / Multi Botticelli (BitPast 4.7.2+): 10050 bytes at $7800. Checked before the
+        // C64 formats, which share the size (Vidcom 64 at $5800, Picasso 64 at $1800).
+        if Plus4Decoder.isBotticelli(data) {
+            let result = Plus4Decoder.decodeBotticelli(data: data)
+            if result.image != nil { return result }
+        }
+
+        // VIC-20 viewer PRG (BitPast 4.7.2+): loads at $1001, 10 SYS 4109
+        if VIC20Decoder.isViewerPRG(data) {
+            let result = VIC20Decoder.decode(data: data, filename: filename)
+            if result.image != nil { return result }
+        }
+
         // More C64 formats (Doodle, Hi-Eddi, Vidcom, Blazing Paddles, packed Koala...): by extension,
         // or by size and load address for files from C64 disks
         if let c64Format = C64Decoder.extraFormatName(data: data, fileExtension: fileExtension, filename: filename),
@@ -300,6 +313,13 @@ class SHRDecoder {
             return koalaResult
         }
 
+        // CoCo PMODE picture as a Disk BASIC LOADM file (BitPast 4.7.2+ writes these for $0E00).
+        // Checked before the size table, whose VIC-20 range takes 3082 bytes.
+        if size == 3082 || size == 6154, TRS80Decoder.loadmBlockLength(data) != nil {
+            let result = TRS80Decoder.decode(data: data, filename: filename)
+            if result.image != nil { return result }
+        }
+
         switch size {
         case 10018:
             return C64Decoder.decodeArtStudio(data: data)
@@ -323,6 +343,9 @@ class SHRDecoder {
         case 54272...54279:
             // MSX Screen 8 (256x212, 8bpp) - may have BSAVE header
             return MSXDecoder.decodeScreen8(data: data)
+        case 30375 where data[0] == 0xFE:
+            // MSX Screen 5 BSAVE of VRAM $0000-$769F: bitmap, then the palette at $7680
+            return MSXDecoder.decodeScreen5(data: data)
         case 27136...27143:
             // MSX Screen 5 (256x212, 4bpp) - may have BSAVE header
             return MSXDecoder.decodeScreen5(data: data)

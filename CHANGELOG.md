@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+### New Formats
+
+Files written by BitPast 4.7.2 and later:
+
+- **Plus/4 Botticelli and Multi Botticelli**: 10,050-byte pictures that load at $7800, also from D64/D71/D81 disks
+- **VIC-20 Viewer Programs**: the `.prg` files that load at $1001 and show their picture when run, in HiRes and LowRes, also from disks
+- **CoCo LOADM Pictures**: PMODE 1 and 3 pictures saved as Disk BASIC files show the CoCo's real green, yellow, blue and red. Raw screen dumps keep their previous colors
+- **MSX Screen 5 with Palette**: BSAVE files of $0000-$769F open with the palette stored at $7680
+
 ### Fixes
 
+- **Plus/4 Colors**: red and blue were swapped in all Plus/4 pictures
+- **CoCo PMODE 3 or 4**: the two modes have the same file size and are told apart by their contents; this is now more reliable
+- **CoCo 3 Brown**: the default palette's brown is now the GIME's color 36, as in BitPast
 - **Palette Edits Keep Other Changes**: editing or resetting colors after a crop, rotation, flip, invert or adjustment redrew the whole original picture and lost those changes. They are now kept, and palette edits can be undone (one drag in the color panel is one step)
 - **Crop Selection**: every drag starts a new selection. The selection stays on the same pixels when zooming, is cleared when another picture is chosen, and always matches the cropped area
 - **Movie Crossfade**: crossfade and zoom transitions no longer get darker halfway

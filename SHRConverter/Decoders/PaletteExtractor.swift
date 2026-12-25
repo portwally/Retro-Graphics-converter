@@ -641,6 +641,11 @@ struct PaletteExtractor {
         // For display, we show a representative subset or the colors used in the image
         var usedColors: Set<Int> = []
 
+        // Botticelli / Multi Botticelli files have their own layout
+        if Plus4Decoder.isBotticelli(data) {
+            usedColors = Plus4Decoder.botticelliColours(data)
+        }
+
         // Try to extract colors actually used in the image
         let isMulticolor = mode == "Multicolor"
         var offset = 0
@@ -663,7 +668,7 @@ struct PaletteExtractor {
         let screenOffset = nibbleOffset + 1000
 
         // Extract colors from nibble/screen RAM
-        if data.count >= screenOffset + 1000 {
+        if !Plus4Decoder.isBotticelli(data) && data.count >= screenOffset + 1000 {
             for i in 0..<1000 {
                 let nibbleByte = data[nibbleOffset + i]
                 let screenByte = data[screenOffset + i]
@@ -1455,7 +1460,7 @@ struct PaletteExtractor {
             // Default: CoCo 3 GIME palette - calculated from GIME indices
             // Must match exactly: TRS80Decoder.coco3Palette and BitPast's coco3Fixed16
             // GIME RGB222: index = R*16 + G*4 + B, each channel scaled by 85 (0→0, 1→85, 2→170, 3→255)
-            let gimeIndices = [0, 63, 48, 12, 3, 15, 51, 60, 21, 42, 32, 8, 2, 52, 44, 7]
+            let gimeIndices = [0, 63, 48, 12, 3, 15, 51, 60, 21, 42, 32, 8, 2, 52, 36, 7]
             var colors: [PaletteColor] = []
 
             // For 4-color mode (640x200), only use first 4 colors
@@ -1478,6 +1483,10 @@ struct PaletteExtractor {
                 ]
                 return PaletteInfo(singlePalette: colors, platformName: "TRS-80 CoCo PMODE 4")
 
+            } else if TRS80Decoder.loadmBlockLength(data) != nil {
+                // LOADM file: the MC6847's colour set 0 (green, yellow, blue, red)
+                let colors = TRS80Decoder.pmode4ColourHardware.map { PaletteColor(r: $0.r, g: $0.g, b: $0.b) }
+                return PaletteInfo(singlePalette: colors, platformName: "TRS-80 CoCo PMODE 3")
             } else {
                 // PMODE 3: 4-color mode (Black, Green, Yellow, Blue)
                 // Matches TRS80Decoder.cocoPalette (Color Set 0)

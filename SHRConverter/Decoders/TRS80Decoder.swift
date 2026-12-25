@@ -111,6 +111,25 @@ class TRS80Decoder {
         (0x80, 0x40, 0x00)   // 15: Brown
     ]
 
+    /// The four colours of PMODE 1 and 3 for codes 00, 01, 10, 11.
+    /// On the MC6847 (colour set 0) they are green, yellow, blue and red: BitPast 4.7.2+ writes its
+    /// LOADM files that way. Raw screen dumps keep the older black, green, yellow, blue reading
+    /// that earlier BitPast versions used.
+    static let pmode4ColourHardware: [(r: UInt8, g: UInt8, b: UInt8)] = [
+        (0x00, 0xFF, 0x00), (0xFF, 0xFF, 0x00), (0x00, 0x00, 0xFF), (0xFF, 0x00, 0x00)
+    ]
+    static let pmode4ColourLegacy: [(r: UInt8, g: UInt8, b: UInt8)] = Array(cocoPalette.prefix(4))
+
+    /// Length of the single picture block of a Disk BASIC LOADM file (00, length, address, data,
+    /// then FF 00 00 exec), or nil
+    static func loadmBlockLength(_ data: Data) -> Int? {
+        guard data.count >= 10, data[data.startIndex] == 0x00 else { return nil }
+        let length = (Int(data[data.startIndex + 1]) << 8) | Int(data[data.startIndex + 2])
+        guard [1024, 3072, 6144, 32000].contains(length),
+              data.count >= 5 + length, data.count <= 5 + length + 16 else { return nil }
+        return length
+    }
+
     // MARK: - CoCo 3 Color Palette (GIME RGB222)
     // GIME uses 6-bit RGB (2 bits per channel): values 0, 85, 170, 255
     // Full 64-color GIME palette for direct index mapping
@@ -145,7 +164,7 @@ class TRS80Decoder {
         gime64Palette[8],   // 11: Dark Green (R0G2B0)
         gime64Palette[2],   // 12: Dark Blue (R0G0B2)
         gime64Palette[52],  // 13: Orange (R3G1B0)
-        gime64Palette[44],  // 14: Brown (R2G2B0)
+        gime64Palette[36],  // 14: Brown (R2G1B0), as BitPast 4.7.2+
         gime64Palette[7]    // 15: Sky Blue (R0G1B3)
     ]
 
@@ -153,7 +172,7 @@ class TRS80Decoder {
     // Common format: 6144 bytes
     // Output: 256x192 to correct aspect ratio (CoCo pixels were ~2:1 wide)
 
-    static func decodePMode3(data: Data) -> (image: CGImage?, type: AppleIIImageType) {
+    static func decodePMode3(data: Data, hardwareColours: Bool = false) -> (image: CGImage?, type: AppleIIImageType) {
         let outputWidth = 256  // Double horizontal for correct aspect ratio (source is 128)
         let height = 192
         let bytesPerLine = 32  // 128 pixels * 2 bits / 8 = 32 bytes
@@ -165,8 +184,7 @@ class TRS80Decoder {
 
         var rgbaBuffer = [UInt8](repeating: 0, count: outputWidth * height * 4)
 
-        // Color set 0: Black, Green, Yellow, Blue (matches BitPast)
-        let colorSet = [0, 1, 2, 3]
+        let colours = hardwareColours ? pmode4ColourHardware : pmode4ColourLegacy
 
         for y in 0..<height {
             for byteX in 0..<bytesPerLine {
@@ -179,12 +197,11 @@ class TRS80Decoder {
                 for pixel in 0..<4 {
                     let shift = (3 - pixel) * 2
                     let colorIndex = Int((byte >> shift) & 0x03)
-                    let color = colorSet[colorIndex]
 
                     let sourceX = byteX * 4 + pixel
                     let outputX = sourceX * 2  // Double each pixel horizontally
 
-                    let rgb = cocoPalette[color]
+                    let rgb = colours[colorIndex]
 
                     // Write doubled pixel (2 pixels wide)
                     for dx in 0..<2 {
@@ -209,7 +226,7 @@ class TRS80Decoder {
     // 3072 bytes: same pixel encoding as PMODE 3 at half the vertical resolution.
     // Output: 256x192 (each pixel doubled in both directions) to match PMODE 3 output.
 
-    static func decodePMode1(data: Data) -> (image: CGImage?, type: AppleIIImageType) {
+    static func decodePMode1(data: Data, hardwareColours: Bool = false) -> (image: CGImage?, type: AppleIIImageType) {
         let outputWidth = 256
         let outputHeight = 192
         let sourceHeight = 96
@@ -227,7 +244,7 @@ class TRS80Decoder {
 
                 for pixel in 0..<4 {
                     let shift = (3 - pixel) * 2
-                    let rgb = cocoPalette[Int((byte >> shift) & 0x03)]
+                    let rgb = (hardwareColours ? pmode4ColourHardware : pmode4ColourLegacy)[Int((byte >> shift) & 0x03)]
                     let outputX = (byteX * 4 + pixel) * 2
 
                     for dy in 0..<2 {
@@ -467,143 +484,57 @@ class TRS80Decoder {
 
     // MARK: - Auto-detect PMODE 3 vs PMODE 4
 
-    /// Analyzes 6144-byte data to determine if it's PMODE 3 (4-color) or PMODE 4 (2-color)
-    /// PMODE 3: 128x192, 2 bits/pixel - uses color indices 0-3
-    /// PMODE 4: 256x192, 1 bit/pixel - uses only 0 and 1
+    /// True if 6144 bytes look like PMODE 3 (128x192, 2 bits per pixel) rather than PMODE 4 (256x192, 1 bit).
+    ///
+    /// Read as single bits, a PMODE 4 picture looks the same at every bit position, so two bits of
+    /// one 2-bit pixel (positions 2k, 2k+1) agree as often as two bits across pixels (2k+1, 2k+2).
+    /// PMODE 3 breaks that symmetry. Colour set 0's yellow (01) and blue (10) make neighbouring bits
+    /// disagree along a row but not down a column, while PMODE 4 dither patterns look alike both
+    /// ways. The thresholds were set on 555 BitPast pictures (old and new colour mapping, PMODE 3 in
+    /// both colour sets and PMODE 4, every dither), of which 98% come out right; nearly solid
+    /// pictures, which could be either, are taken as PMODE 4.
     private static func detectPMode(data: Data) -> Bool {
-        // Returns true if likely PMODE 3 (4 colors), false if PMODE 4 (2 colors)
-        //
-        // PMODE 4: 256x192, 1bpp - each bit is a pixel (2 colors: black + green/white)
-        // PMODE 3: 128x192, 2bpp - each 2-bit value is a pixel (4 colors)
-        //
-        // Key insight: In PMODE 4 dithered images, when read as 2-bit pairs:
-        // - Alternating pixels (01, 10) are very common due to dithering
-        // - This creates a characteristic "mixed pair" pattern
-        // In PMODE 3 (true 4-color), colors are more deliberately placed
+        let bytesPerRow = 32
+        let rows = min(data.count, 6144) / bytesPerRow
+        guard rows > 1 else { return false }
+        let bytes = [UInt8](data.prefix(rows * bytesPerRow))
 
-        let sampleSize = min(data.count, 6144)
-        var pairCounts = [Int](repeating: 0, count: 4)
-        var transitionCount = 0  // Count bit transitions within bytes
-
-        for i in 0..<sampleSize {
-            let byte = data[i]
-
-            // Extract 4 2-bit pairs from each byte
-            for shift in stride(from: 6, through: 0, by: -2) {
-                let pair = Int((byte >> shift) & 0x03)
-                pairCounts[pair] += 1
-            }
-
-            // Count bit transitions (characteristic of PMODE 4 dithering)
-            var transitions = 0
-            for bit in 0..<7 {
-                let b1 = (byte >> bit) & 1
-                let b2 = (byte >> (bit + 1)) & 1
-                if b1 != b2 {
-                    transitions += 1
+        var within = 0, across = 0, vertical = 0, ones = 0
+        for row in 0..<rows {
+            var previousBit = -1
+            for column in 0..<bytesPerRow {
+                let byte = Int(bytes[row * bytesPerRow + column])
+                ones += byte.nonzeroBitCount
+                if row > 0 {
+                    vertical += 8 - (byte ^ Int(bytes[(row - 1) * bytesPerRow + column])).nonzeroBitCount
+                }
+                for bit in 0..<8 {
+                    let value = (byte >> (7 - bit)) & 1
+                    if previousBit >= 0 && value == previousBit {
+                        if bit % 2 == 1 { within += 1 } else { across += 1 }
+                    }
+                    previousBit = value
                 }
             }
-            transitionCount += transitions
         }
 
-        let totalPairs = pairCounts.reduce(0, +)
-        let totalPossibleTransitions = sampleSize * 7
-        let transitionRatio = Double(transitionCount) / Double(totalPossibleTransitions)
+        let withinPairs = Double(rows * 128)
+        let acrossPairs = Double(rows * 127)
+        let verticalPairs = Double((rows - 1) * 256)
+        let horizontalAgree = Double(within + across) / (withinPairs + acrossPairs)
+        let disagreement = 1 - horizontalAgree
+        guard disagreement >= 0.002 else { return false }   // (nearly) solid
 
-        // Count "mixed" pairs (01, 10) - high ratio indicates PMODE 4 dithering
-        let mixedPairs = pairCounts[1] + pairCounts[2]  // 01 and 10
-        let mixedRatio = Double(mixedPairs) / Double(totalPairs)
+        // Agreement beyond what the share of ones would give by chance
+        let p = Double(ones) / Double(rows * 256)
+        let chance = p * p + (1 - p) * (1 - p)
+        let scale = max(1e-9, 1 - chance)
+        let horizontal = (horizontalAgree - chance) / scale
+        let verticalKappa = (Double(vertical) / verticalPairs - chance) / scale
 
-        // Count how many of the 4 possible values are significantly used
-        let threshold = totalPairs / 20  // 5% threshold
-        var significantValues = 0
-        for count in pairCounts {
-            if count > threshold {
-                significantValues += 1
-            }
-        }
-
-        // PMODE 4 characteristics:
-        // 1. High transition ratio (dithering creates alternating bits)
-        // 2. High mixed pair ratio (01, 10 pairs from alternating pixels)
-        // 3. Even distribution across all 4 pair values (dithering spreads evenly)
-
-        // If transition ratio is high (>35%), likely PMODE 4 dithered image
-        if transitionRatio > 0.35 {
-            return false  // PMODE 4
-        }
-
-        // If mixed pairs dominate (>40% of all pairs), likely PMODE 4
-        if mixedRatio > 0.40 {
-            return false  // PMODE 4
-        }
-
-        // Check for solid byte patterns (undithered PMODE 4)
-        var solidByteCount = 0
-        for i in 0..<sampleSize {
-            let byte = data[i]
-            if byte == 0x00 || byte == 0xFF || byte == 0xAA || byte == 0x55 {
-                solidByteCount += 1
-            }
-        }
-        let solidRatio = Double(solidByteCount) / Double(sampleSize)
-
-        // High solid byte ratio with few significant pair values = PMODE 4
-        if solidRatio > 0.3 && significantValues <= 2 {
-            return false  // PMODE 4
-        }
-
-        // If only 2 significant pair values and they're opposites (00,11 or 01,10), PMODE 4
-        if significantValues == 2 {
-            let has00 = pairCounts[0] > threshold
-            let has11 = pairCounts[3] > threshold
-            let has01 = pairCounts[1] > threshold
-            let has10 = pairCounts[2] > threshold
-            if (has00 && has11) || (has01 && has10) {
-                return false  // PMODE 4
-            }
-        }
-
-        // PMODE 3 characteristics (true 4-color images):
-        // 1. Uses 3-4 distinct colors deliberately placed
-        // 2. Colors are in blocks/regions, not random dithering
-        // 3. Lower transition ratio than dithered 2-color images
-
-        // If 3+ significant color values are used, likely PMODE 3 (true 4-color)
-        // unless we have very high transitions indicating dithering
-        if significantValues >= 3 && transitionRatio < 0.35 {
-            return true  // PMODE 3 - uses multiple colors
-        }
-
-        // If transition ratio is low, likely PMODE 3 with solid color regions
-        if transitionRatio < 0.30 {
-            return true  // PMODE 3
-        }
-
-        // If pair distribution is uneven (one or two colors dominate), PMODE 3
-        let maxPairCount = pairCounts.max() ?? 0
-        let minPairCount = pairCounts.min() ?? 0
-        let dominanceRatio = Double(maxPairCount) / Double(max(minPairCount, 1))
-        if dominanceRatio > 3.0 {
-            return true  // PMODE 3 - deliberate color placement creates uneven distribution
-        }
-
-        // If mixed pairs are relatively low, PMODE 3
-        if mixedRatio < 0.35 {
-            return true  // PMODE 3
-        }
-
-        // High transitions (>40%) with balanced distribution = PMODE 4 dithered
-        if transitionRatio > 0.40 && significantValues == 4 {
-            let balanceRatio = Double(minPairCount) / Double(max(maxPairCount, 1))
-            if balanceRatio > 0.4 {
-                return false  // PMODE 4 dithered - very even distribution
-            }
-        }
-
-        // Default to PMODE 3 (4-color) - PMODE 4 has distinctive dithering patterns
-        // that should be caught by earlier checks
-        return true
+        let phase = Double(within) / withinPairs - Double(across) / acrossPairs
+        return abs(phase) > 0.008 || abs(phase) / disagreement > 0.2
+            || (horizontal < 0.1 && verticalKappa - horizontal > 0.3)
     }
 
     // MARK: - Auto-detect CoCo 3 mode (320x200 16-color vs 640x200 4-color)
@@ -723,14 +654,13 @@ class TRS80Decoder {
 
     // MARK: - Auto-detect TRS-80 format
 
-    static func decode(data: Data, filename: String? = nil) -> (image: CGImage?, type: AppleIIImageType) {
+    static func decode(data: Data, filename: String? = nil, hardwareColours: Bool = false) -> (image: CGImage?, type: AppleIIImageType) {
         // Files saved from Disk BASIC carry a 5-byte preamble (00, length, load address) and a
-        // 5-byte postamble; the picture is the block in between
-        if data.count >= 10 && data[0] == 0x00 {
-            let blockLength = (Int(data[1]) << 8) | Int(data[2])
-            if [1024, 3072, 6144, 32000].contains(blockLength) && data.count >= 5 + blockLength && data.count <= 5 + blockLength + 16 {
-                return decode(data: data.subdata(in: 5..<(5 + blockLength)), filename: filename)
-            }
+        // 5-byte postamble; the picture is the block in between. Such files show the MC6847's own
+        // four colours in PMODE 1/3 (BitPast 4.7.2+ writes them so).
+        if let blockLength = loadmBlockLength(data) {
+            let start = data.startIndex + 5
+            return decode(data: data.subdata(in: start..<(start + blockLength)), filename: filename, hardwareColours: true)
         }
 
         let dataSize = data.count
@@ -743,7 +673,7 @@ class TRS80Decoder {
         } else if (ext == "max" || ext == "pic" || ext == "pix") && dataSize == 6144 {
             // CoCo PMODE graphics - auto-detect mode
             if detectPMode(data: data) {
-                return decodePMode3(data: data)
+                return decodePMode3(data: data, hardwareColours: hardwareColours)
             } else {
                 return decodePMode4(data: data)
             }
@@ -763,14 +693,14 @@ class TRS80Decoder {
             // CoCo PMODE 3 or PMODE 4 - both are 6144 bytes
             // Auto-detect based on content analysis
             if detectPMode(data: data) {
-                return decodePMode3(data: data)
+                return decodePMode3(data: data, hardwareColours: hardwareColours)
             } else {
                 return decodePMode4(data: data)
             }
         } else if dataSize == 3072 {
             // CoCo PMODE 1 (128x96, 4 colors). PMODE 2 (128x192, 2 colors) has the same
             // size and cannot be told apart; PMODE 1 is assumed, as PMODE 3 is for 6144 bytes.
-            return decodePMode1(data: data)
+            return decodePMode1(data: data, hardwareColours: hardwareColours)
         } else if isCoCo3Size(dataSize) {
             // CoCo 3 modes - check for 640x200 vs 320x200
             if dataSize == 32000 && detectCoCo3Mode(data: data) {

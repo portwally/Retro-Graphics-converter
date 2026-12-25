@@ -37,6 +37,11 @@ class VIC20Decoder {
     static func decode(data: Data, filename: String? = nil) -> (image: CGImage?, type: AppleIIImageType) {
         let size = data.count
 
+        // BitPast 4.7.2+ viewer program (loads at $1001, 10 SYS 4109)
+        if isViewerPRG(data) {
+            return decodeViewerPRG(data: data)
+        }
+
         // VIC-20 PRG files are typically 3100-3200 bytes
         // Structure: load_addr(2) + basic_stub + viewer + screen(506) + color(506) + charset(2048)
         // Minimum: 2 + 506 + 506 + 2048 = 3062 bytes (without viewer)
@@ -56,6 +61,80 @@ class VIC20Decoder {
         }
 
         return (nil, .Unknown)
+    }
+
+    // MARK: - Viewer PRG (BitPast 4.7.2 and later)
+    // A program for the unexpanded VIC-20 that loads at $1001 and shows the picture when RUN:
+    //   $1001  10 SYS 4109
+    //   $100D  LDA #r900F : STA $900F : LDA #r900E : STA $900E, then the copy loop
+    //   $1100  colour RAM (506)
+    //   $1400  character set (256 × 8)
+    //   $1C00  screen codes (506)
+    // File offset = address - $1001 + 2. A cell is multicolour when its colour RAM value has bit 3 set.
+
+    static let viewerPRGSize = 2 + 0x1C00 + 506 - 0x1001   // 3579
+    private static let viewerColourOffset = 0x1100 - 0x0FFF
+    private static let viewerCharsetOffset = 0x1400 - 0x0FFF
+    private static let viewerScreenOffset = 0x1C00 - 0x0FFF
+
+    static func isViewerPRG(_ data: Data) -> Bool {
+        guard data.count >= viewerPRGSize && data.count <= viewerPRGSize + 1 else { return false }
+        let b = [UInt8](data.prefix(24))
+        let stub: [UInt8] = [0x01, 0x10, 0x0B, 0x10, 0x0A, 0x00, 0x9E, 0x34, 0x31, 0x30, 0x39, 0x00]
+        return Array(b[0..<12]) == stub
+            && b[14] == 0xA9 && b[16] == 0x8D && b[17] == 0x0F && b[18] == 0x90
+            && b[19] == 0xA9 && b[21] == 0x8D && b[22] == 0x0E && b[23] == 0x90
+    }
+
+    private static func decodeViewerPRG(data: Data) -> (image: CGImage?, type: AppleIIImageType) {
+        let bytes = [UInt8](data)
+        let r900F = Int(bytes[15])
+        let r900E = Int(bytes[20])
+        let background = r900F >> 4
+        let border = r900F & 0x07
+        let auxiliary = r900E >> 4
+        let inverted = (r900F & 0x08) == 0   // bit 3 clear: hires characters in reverse video
+
+        var pixels = [UInt8](repeating: 255, count: screenWidth * screenHeight * 4)
+        var multicolourCells = 0
+
+        for cellY in 0..<charsY {
+            for cellX in 0..<charsX {
+                let cell = cellY * charsX + cellX
+                let code = Int(bytes[viewerScreenOffset + cell])
+                let colourRAM = Int(bytes[viewerColourOffset + cell])
+                let isMulticolour = (colourRAM & 0x08) != 0
+                if isMulticolour { multicolourCells += 1 }
+                let cellColour = colourRAM & 0x07
+
+                for py in 0..<8 {
+                    let row = bytes[viewerCharsetOffset + code * 8 + py]
+                    let y = cellY * 8 + py
+                    for px in 0..<8 {
+                        let colour: Int
+                        if isMulticolour {
+                            switch (row >> (6 - (px / 2) * 2)) & 0x03 {
+                            case 0: colour = background
+                            case 1: colour = border
+                            case 2: colour = cellColour
+                            default: colour = auxiliary
+                            }
+                        } else {
+                            let set = ((row >> (7 - px)) & 1) == 1
+                            colour = set != inverted ? cellColour : background
+                        }
+                        let rgb = vic20Palette[colour]
+                        let o = (y * screenWidth + cellX * 8 + px) * 4
+                        pixels[o] = rgb.r; pixels[o + 1] = rgb.g; pixels[o + 2] = rgb.b
+                    }
+                }
+            }
+        }
+
+        guard let image = createImage(from: pixels, width: screenWidth, height: screenHeight) else {
+            return (nil, .Unknown)
+        }
+        return (image, .VIC20(mode: multicolourCells > 253 ? "Multicolor" : "HiRes", colors: 16))
     }
 
     // MARK: - PRG Format Decoder
@@ -324,7 +403,7 @@ class VIC20Decoder {
             if data[14] == 0xA9 && data[16] == 0x8D && data[17] == 0x0F && data[18] == 0x90 {
                 let regValue = Int(data[15])
                 color0 = (regValue >> 4) & 0x0F
-                color1 = regValue & 0x0F
+                color1 = regValue & 0x07  // bit 3 is the normal/reverse video bit
             }
             if data[19] == 0xA9 && data[21] == 0x8D && data[22] == 0x0E && data[23] == 0x90 {
                 let regValue = Int(data[20])
@@ -338,7 +417,7 @@ class VIC20Decoder {
                         if i >= 2 && data[i - 2] == 0xA9 {
                             let regValue = Int(data[i - 1])
                             color0 = (regValue >> 4) & 0x0F
-                            color1 = regValue & 0x0F
+                            color1 = regValue & 0x07  // bit 3 is the normal/reverse video bit
                         }
                     }
                     if data[i] == 0x8D && data[i + 1] == 0x0E && data[i + 2] == 0x90 {

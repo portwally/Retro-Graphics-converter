@@ -277,7 +277,13 @@ class MSXDecoder {
             // First, check for palette at VRAM address 0x7680 (full VRAM dump)
             // This is the standard MSX2 palette location
             let vramPaletteFileOffset = 7 + vramPaletteOffset
-            if data.count >= vramPaletteFileOffset + 32 {
+            let bsaveStart = Int(data[1]) | Int(data[2]) << 8
+            let bsaveEnd = Int(data[3]) | Int(data[4]) << 8
+            if bsaveStart == 0 && bsaveEnd == vramPaletteOffset + 31 && data.count >= vramPaletteFileOffset + 32 {
+                // BSAVE of VRAM $0000-$769F (BitPast 4.7.2+): the palette is at $7680, whatever its colours
+                palette = extractMSX2Palette(data: data, offset: vramPaletteFileOffset)
+                paletteFound = true
+            } else if data.count >= vramPaletteFileOffset + 32 {
                 let vramPalette = extractMSX2Palette(data: data, offset: vramPaletteFileOffset)
                 if isValidMSX2Palette(vramPalette) {
                     palette = vramPalette

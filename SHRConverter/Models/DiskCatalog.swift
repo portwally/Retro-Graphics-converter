@@ -237,7 +237,7 @@ struct ImageItem: Identifiable {
         case .NEOchrome(_): return "neo"
         case .AtariSTPicture(let format, _, _, _): return format == "Doodle" ? "doo" : "art"
         case .C64(_): return "c64"
-        case .Plus4(let mode, _): return mode == "Multicolor" ? "ocp" : "art"
+        case .Plus4(let mode, _): return mode.hasSuffix("Botticelli") ? "prg" : (mode == "Multicolor" ? "ocp" : "art")
         case .VIC20(_, _): return "prg"
         case .ZXSpectrum: return "scr"
         case .AmstradCPC(_, _): return "cpc"

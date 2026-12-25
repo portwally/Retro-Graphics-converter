@@ -7,8 +7,11 @@ class Plus4Decoder {
 
     // Plus/4 palette: 128 colors (16 hues × 8 luminance levels)
     // Color index = luminance * 16 + hue
-    // From Plus4Renderer.java
-    static let plus4Palette: [(r: UInt8, g: UInt8, b: UInt8)] = [
+    // From Plus4Renderer.java, which stores each entry as blue, green, red (hue 2 is red,
+    // hue 6 blue); BitPast reads the same table that way.
+    static let plus4Palette: [(r: UInt8, g: UInt8, b: UInt8)] = plus4PaletteBGR.map { (r: $0.r, g: $0.g, b: $0.b) }
+
+    private static let plus4PaletteBGR: [(b: UInt8, g: UInt8, r: UInt8)] = [
         // Luminance 0 (darkest)
         (0x00, 0x00, 0x00), (0x17, 0x17, 0x17), (0x0a, 0x07, 0x46), (0x26, 0x2a, 0x00),
         (0x46, 0x02, 0x3e), (0x00, 0x33, 0x00), (0x70, 0x0d, 0x0f), (0x00, 0x21, 0x1f),
@@ -214,10 +217,100 @@ class Plus4Decoder {
         return (cgImage, .Plus4(mode: "Multicolor", colors: 128))
     }
 
+    // MARK: - Botticelli / Multi Botticelli (BitPast 4.7.2 and later)
+    // 10050 bytes loading at $7800, a copy of the TED attribute and bitmap memory:
+    //   $7800  luminance (1000), padded to $7C00
+    //          Multi Botticelli: "MULT" at $7BFA, then the colours for bit pairs 11 and 00
+    //          at $7BFE and $7BFF, each stored as hue × 16 + luminance
+    //   $7C00  colour (1000), padded to $8000
+    //   $8000  bitmap (8000)
+    // C64 Vidcom 64 ($5800) and Picasso 64 ($1800) have the same size; the load address tells them apart.
+
+    static let botticelliLumaOffset = 2
+    static let botticelliColourOffset = 2 + 0x400
+    static let botticelliBitmapOffset = 2 + 0x800
+
+    /// True for a Botticelli file: 10050 bytes (10051 with the extra byte some D64 extractions add) at $7800
+    static func isBotticelli(_ data: Data) -> Bool {
+        guard data.count == 10050 || data.count == 10051 else { return false }
+        return data[data.startIndex] == 0x00 && data[data.startIndex + 1] == 0x78
+    }
+
+    /// The colours for bit pairs 00 and 11 of a Multi Botticelli file (palette indices), or nil for hires
+    static func botticelliMulticolours(_ data: Data) -> (bits00: Int, bits11: Int)? {
+        let base = data.startIndex + botticelliLumaOffset + 0x3FA
+        guard data.count >= botticelliBitmapOffset, Array(data[base..<(base + 4)]) == Array("MULT".utf8) else { return nil }
+        // Stored hue × 16 + luminance; the palette index is luminance × 16 + hue
+        func index(_ b: UInt8) -> Int { Int(b & 0x07) * 16 + Int(b >> 4) }
+        return (bits00: index(data[base + 5]), bits11: index(data[base + 4]))
+    }
+
+    /// Palette indices of every colour the file uses
+    static func botticelliColours(_ data: Data) -> Set<Int> {
+        var used = Set<Int>()
+        let multi = botticelliMulticolours(data)
+        if let m = multi { used.insert(m.bits00); used.insert(m.bits11) }
+        for cell in 0..<1000 {
+            let luma = data[data.startIndex + botticelliLumaOffset + cell]
+            let colour = data[data.startIndex + botticelliColourOffset + cell]
+            // Low nibbles go together (luma low with hue high for the first colour), as BitPast writes them
+            used.insert((Int(luma & 0x07) * 16 + Int(colour >> 4)) % 128)
+            used.insert((Int((luma >> 4) & 0x07) * 16 + Int(colour & 0x0F)) % 128)
+        }
+        return used
+    }
+
+    static func decodeBotticelli(data: Data) -> (image: CGImage?, type: AppleIIImageType) {
+        guard isBotticelli(data) else { return (nil, .Unknown) }
+        let bytes = [UInt8](data)
+        let multi = botticelliMulticolours(data)
+        let width = 320, height = 200
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+
+        for cellY in 0..<25 {
+            for cellX in 0..<40 {
+                let cell = cellY * 40 + cellX
+                let luma = bytes[botticelliLumaOffset + cell]
+                let colour = bytes[botticelliColourOffset + cell]
+                // Hires: luma (bg << 4 | fg), colour (fg hue << 4 | bg hue).
+                // Multicolour: the same nibbles give the cell's colours for bit pairs 01 and 10.
+                let first = Int(luma & 0x0F) * 16 + Int(colour >> 4)
+                let second = Int(luma >> 4) * 16 + Int(colour & 0x0F)
+                let cellColours: [Int]
+                if let m = multi {
+                    cellColours = [m.bits00, first, second, m.bits11]
+                } else {
+                    cellColours = [second, first]  // bit 0 = background, bit 1 = foreground
+                }
+                for row in 0..<8 {
+                    let b = bytes[botticelliBitmapOffset + cell * 8 + row]
+                    let y = cellY * 8 + row
+                    for x0 in 0..<8 {
+                        let index: Int
+                        if multi != nil {
+                            index = Int((b >> (6 - (x0 / 2) * 2)) & 0x03)
+                        } else {
+                            index = Int((b >> (7 - x0)) & 1)
+                        }
+                        let rgb = plus4Palette[cellColours[index] % 128]
+                        let o = (y * width + cellX * 8 + x0) * 4
+                        rgba[o] = rgb.r; rgba[o + 1] = rgb.g; rgba[o + 2] = rgb.b
+                    }
+                }
+            }
+        }
+        guard let image = ImageHelpers.createCGImage(from: rgba, width: width, height: height) else {
+            return (nil, .Unknown)
+        }
+        return (image, .Plus4(mode: multi != nil ? "Multi Botticelli" : "Botticelli", colors: 128))
+    }
+
     // MARK: - Auto-detect Plus/4 format by size
 
     static func decode(data: Data, filename: String? = nil) -> (image: CGImage?, type: AppleIIImageType) {
         let size = data.count
+
+        if isBotticelli(data) { return decodeBotticelli(data: data) }
 
         // Try to determine format by file extension
         let ext = ImageHelpers.fileExtension(of: filename)

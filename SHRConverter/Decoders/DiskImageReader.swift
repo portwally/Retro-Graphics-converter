@@ -1069,8 +1069,10 @@ extension DiskImageReader {
                     // C64: 9000-10020 bytes (Koala, Art Studio, etc.), plus every other C64 format
                     //      the decoder knows by size, load address, signature or GG/JJ name
                     // Plus/4: 10002-10004 bytes (Multicolor/HiRes)
-                    // VIC-20: 3060-3500 bytes (PRG with screen+color+charset)
+                    // VIC-20: 3060-3500 bytes (PRG with screen+color+charset), or the viewer PRG
+                    // Plus/4 Botticelli: 10050 bytes at $7800
                     let isGraphics = (fileData.count >= 3060 && fileData.count <= 3500) ||
+                                     VIC20Decoder.isViewerPRG(fileData) || Plus4Decoder.isBotticelli(fileData) ||
                                      (fileData.count >= 9000 && fileData.count <= 10020) ||
                                      C64Decoder.extraFormatName(data: fileData,
                                                                 fileExtension: ImageHelpers.fileExtension(of: fileName),
