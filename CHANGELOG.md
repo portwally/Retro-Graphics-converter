@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 4.6.2 - 2026-12-25
 
 ### New Formats
 
