@@ -46,8 +46,18 @@ class RetroDecoder {
         (0xF9, 0xF3, 0xFF)   // 26: Bright White
     ]
     
+    /// A Spectrum screen with its 768 attribute bytes. Files with only the 6144 pixel bytes get
+    /// the colors the Spectrum starts with: black ink on white paper.
+    static func zxSpectrumScreen(_ data: Data) -> Data? {
+        switch data.count {
+        case 6912: return data
+        case 6144: return data + Data(repeating: 0x38, count: 768)
+        default: return nil
+        }
+    }
+
     static func decodeZXSpectrum(data: Data) -> (image: CGImage?, type: AppleIIImageType) {
-        guard data.count == 6912 else { return (nil, .Unknown) }
+        guard let data = zxSpectrumScreen(data) else { return (nil, .Unknown) }
         
         let width = 256, height = 192
         var rgbaBuffer = [UInt8](repeating: 0, count: width * height * 4)

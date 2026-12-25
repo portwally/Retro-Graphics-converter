@@ -113,7 +113,7 @@ struct HelpView: View {
 
             BulletPoint(text: "**Import Button** - Click to open a file picker dialog")
             BulletPoint(text: "**Drag & Drop** - Drag files directly onto the window")
-            BulletPoint(text: "**Folders** - Open or drop a folder to scan everything inside it")
+            BulletPoint(text: "**Folders** - Open or drop a folder to scan everything inside it (files over 100 MB are skipped)")
             BulletPoint(text: "**Keyboard** - Press Cmd+O to open the import dialog")
 
             Divider()
@@ -566,6 +566,8 @@ struct HelpView: View {
             FormatRow(format: ".dsk (MSX)", description: "MSX disk image (360KB/720KB)")
             FormatRow(format: ".ssd", description: "BBC Micro single-sided DFS disk (100KB/200KB)")
             FormatRow(format: ".dsd", description: "BBC Micro double-sided DFS disk (200KB/400KB)")
+            FormatRow(format: ".trd", description: "ZX Spectrum TR-DOS disk image (640KB)")
+            FormatRow(format: ".img", description: "Generic disk image, the system is detected")
         }
     }
 

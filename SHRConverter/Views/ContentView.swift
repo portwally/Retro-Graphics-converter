@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var statusMessage: String = "Drag files/folders or open files to start."
     @State private var isProcessing = false
     @State private var progressString = ""
+    /// Set while files are being read, so the user can stop a long folder scan
+    @State private var runningImport: ImportCancellation?
     @State private var showBrowser = true
     @State private var zoomScale: CGFloat = -1.0  // -1 means "fit to window"
     @State private var filterFormat: String = "All"
@@ -468,7 +470,11 @@ struct ContentView: View {
                 }
                 
                 if isProcessing {
-                    VStack(spacing: 10) { ProgressView().controlSize(.large); Text(progressString).font(.caption).padding(.top, 10) }
+                    VStack(spacing: 10) { ProgressView().controlSize(.large); Text(progressString).font(.caption).padding(.top, 10)
+                        if let runningImport {
+                            Button("Stop") { runningImport.cancel() }.keyboardShortcut(.cancelAction)
+                        }
+                    }
                         .padding().background(Color(NSColor.windowBackgroundColor).opacity(0.9)).cornerRadius(10)
                 }
             }
@@ -870,6 +876,7 @@ struct ContentView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             var totalExported = 0
             var failures: [String] = []
+            var currentNames = Set<String>()
 
             for (index, item) in itemsToExport.enumerated() {
                 DispatchQueue.main.async {
@@ -880,6 +887,7 @@ struct ContentView: View {
                 // Add index to ensure unique filenames
                 let filename = "\(String(format: "%03d", index + 1))_\(baseName).png"
                 let outputURL = picturesFolder.appendingPathComponent(filename)
+                currentNames.insert(filename)
 
                 do {
                     try self.saveImage(image: item.image, to: outputURL, format: .png, scale: scale)
@@ -888,6 +896,9 @@ struct ContentView: View {
                     failures.append("\(filename): \(error.localizedDescription)")
                 }
             }
+
+            // Pictures of an earlier export with this name would still be shown
+            if totalExported > 0 { Self.trashOldScreensaverImages(in: picturesFolder, keeping: currentNames) }
 
             DispatchQueue.main.async {
                 self.isProcessing = false
@@ -905,6 +916,17 @@ struct ContentView: View {
                 // Reveal in Finder
                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: picturesFolder.path)
             }
+        }
+    }
+
+    /// Moves numbered pictures ("012_NAME.png") that are not part of the current export to the
+    /// Trash. Anything else in the folder was put there by the user and stays.
+    static func trashOldScreensaverImages(in folder: URL, keeping current: Set<String>) {
+        let keep = Set(current.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            guard name.range(of: "^[0-9]{3,}_.*\\.png$", options: .regularExpression) != nil,
+                  !keep.contains(name.precomposedStringWithCanonicalMapping.lowercased()) else { continue }
+            try? FileManager.default.trashItem(at: folder.appendingPathComponent(name), resultingItemURL: nil)
         }
     }
 
@@ -997,11 +1019,15 @@ struct ContentView: View {
         // Use target resolution size directly
         let outputSize = settings.resolution.size
 
-        // Remove existing file
-        try? FileManager.default.removeItem(at: outputURL)
+        // Write beside the target first, so a failed export leaves an existing movie alone
+        let workFolder = (try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: outputURL, create: true))
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: workFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workFolder) }
+        let workURL = workFolder.appendingPathComponent(outputURL.lastPathComponent)
 
         // Create asset writer
-        let assetWriter = try AVAssetWriter(outputURL: outputURL, fileType: settings.format == .mov ? .mov : .mp4)
+        let assetWriter = try AVAssetWriter(outputURL: workURL, fileType: settings.format == .mov ? .mov : .mp4)
 
         // Select codec based on settings
         let codecType: AVVideoCodecType = settings.codec == .hevc ? .hevc : .h264
@@ -1116,6 +1142,23 @@ struct ContentView: View {
 
         guard assetWriter.status == .completed else {
             throw assetWriter.error ?? ExportError("The movie file could not be finished.")
+        }
+        try Self.moveIntoPlace(workURL, to: outputURL)
+    }
+
+    /// Puts a finished file at its target, replacing what is there
+    private static func moveIntoPlace(_ source: URL, to target: URL) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: target.path) else {
+            try files.moveItem(at: source, to: target)
+            return
+        }
+        do {
+            _ = try files.replaceItemAt(target, withItemAt: source)
+        } catch {
+            // Some volumes cannot swap files; the new one is complete by now, so copy it over
+            try files.removeItem(at: target)
+            try files.copyItem(at: source, to: target)
         }
     }
 
@@ -1336,7 +1379,11 @@ struct ContentView: View {
                     // aux type say what the file is. Other disks (C64 PRG = type 2 ...) keep the plain
                     // name: the tag would hide the extension and turn off C64 detection by size and
                     // load address, so most C64 pictures did not import (and .cle came out as Hi-Res)
-                    let hasAppleIIType = entry.fileSystem == .prodos || entry.fileSystem == .dos33
+                    let hasAppleIIType: Bool
+                    switch entry.fileSystem {
+                    case .prodos, .dos33: hasAppleIIType = true
+                    case .other: hasAppleIIType = false
+                    }
                     let filename = hasAppleIIType && entry.fileType != 0 ? entry.nameWithTypeInfo : entry.name
                     decodeFilename = filename
                     let decodeResult = SHRDecoder.decode(data: entry.data, filename: filename)
@@ -1511,12 +1558,17 @@ struct ContentView: View {
     func importSources(_ requested: [ImportSource]) {
         guard !requested.isEmpty else { isProcessing = false; return }
         isProcessing = true; statusMessage = "Scanning files and folders..."
+        let cancellation = ImportCancellation()
+        runningImport = cancellation
         DispatchQueue.global(qos: .userInitiated).async {
             var sources: [ImportSource] = []
+            var tooLarge = 0
             for source in requested {
                 var isDirectory: ObjCBool = false
                 if case .file(let url) = source, FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    sources += (self.scanFolder(url: url) ?? []).map { .file($0) }
+                    let found = Self.scanFolder(url: url, cancellation: cancellation)
+                    sources += found.files.map { .file($0) }
+                    tooLarge += found.tooLarge
                 } else {
                     sources.append(source)
                 }
@@ -1529,6 +1581,7 @@ struct ContentView: View {
             var disksNotOpened = 0
 
             for (index, source) in sources.enumerated() {
+                if cancellation.isCancelled { break }
                 let name: String
                 var data: Data?
                 var url: URL
@@ -1569,6 +1622,7 @@ struct ContentView: View {
 
             DispatchQueue.main.async {
                 self.isProcessing = false; self.progressString = ""
+                if self.runningImport === cancellation { self.runningImport = nil }
                 self.imageItems.append(contentsOf: newItems)
                 if !newItems.isEmpty { self.showBrowser = true; if self.selectedImage == nil { self.selectedImage = newItems.first } }
 
@@ -1578,7 +1632,7 @@ struct ContentView: View {
                 }
 
                 // One message for everything that happened
-                var parts: [String] = []
+                var parts: [String] = cancellation.isCancelled ? ["Stopped"] : []
                 if sources.isEmpty {
                     parts.append("No files found")
                 } else if !newItems.isEmpty {
@@ -1588,6 +1642,7 @@ struct ContentView: View {
                 }
                 if disksOpened > 0 { parts.append(disksOpened == 1 ? "Opened 1 disk image" : "Opened \(disksOpened) disk images, one after the other") }
                 if disksNotOpened > 0 { parts.append("Too many disk images at once, \(disksNotOpened) skipped") }
+                if tooLarge > 0 { parts.append("\(tooLarge) file(s) over 100 MB skipped") }
                 if !unreadableDisks.isEmpty { parts.append("Could not read disk image: \(Self.shortList(unreadableDisks))") }
                 if !unreadable.isEmpty { parts.append("Could not read file: \(Self.shortList(unreadable))") }
                 self.statusMessage = parts.joined(separator: " - ")
@@ -1601,17 +1656,25 @@ struct ContentView: View {
         return [[0x89, 0x50, 0x4E, 0x47], [0xFF, 0xD8], [0x47, 0x49, 0x46], [0x42, 0x4D]].contains { start.starts(with: $0) }
     }
 
-    func scanFolder(url: URL) -> [URL]? {
-        var fileURLs: [URL] = []
-        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
+    /// No retro picture or disk image comes near this size; without a limit a scan would read videos
+    /// and archives whole. Files the user picks one by one have no limit.
+    private static let maxScannedFileSize = 100_000_000
+
+    /// All files in a folder and its subfolders, without empty and very large ones
+    private static func scanFolder(url: URL, cancellation: ImportCancellation) -> (files: [URL], tooLarge: Int) {
+        var files: [URL] = []
+        var tooLarge = 0
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return ([], 0) }
         for case let fileURL as URL in enumerator {
-            if let fileAttributes = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]), fileAttributes.isRegularFile == true {
-                if let fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int), fileSize > 0 { fileURLs.append(fileURL) }
-            }
+            if cancellation.isCancelled { break }
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                  let size = values.fileSize, size > 0 else { continue }
+            if size > maxScannedFileSize { tooLarge += 1 } else { files.append(fileURL) }
         }
-        return fileURLs
+        return (files, tooLarge)
     }
-    
+
     // MARK: - Export Functions
     
     /// Writes one image. Safe to call off the main thread: it reads no view state.
@@ -1961,6 +2024,17 @@ struct ContentView: View {
         }
         return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
     }
+}
+
+// MARK: - Import Cancellation
+
+/// Tells a running import to stop; set on the main thread, read on the import's own
+nonisolated final class ImportCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }
 
 // MARK: - Image Edits

@@ -700,7 +700,7 @@ struct PaletteRenderer {
     // MARK: - ZX Spectrum Renderer
 
     private static func renderZXSpectrum(data: Data, palette: PaletteInfo) -> CGImage? {
-        guard data.count == 6912 else { return nil }
+        guard let data = RetroDecoder.zxSpectrumScreen(data) else { return nil }
 
         let primaryPalette = palette.primaryPalette
         guard primaryPalette.count >= 16 else { return nil }

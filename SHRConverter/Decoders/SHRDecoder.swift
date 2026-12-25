@@ -60,6 +60,11 @@ class SHRDecoder {
         let atariSTResult = AtariSTDecoder.decodeExtraFormats(data: data, fileExtension: fileExtension)
         if atariSTResult.image != nil { return atariSTResult }
 
+        // ZX Spectrum screen saved without its colors (6144 bytes, the size of a CoCo PMODE screen)
+        if fileExtension == "scr" && size == 6144 {
+            return RetroDecoder.decodeZXSpectrum(data: data)
+        }
+
         // TRS-80/CoCo formats by extension
         let trs80Extensions = ["max", "cm3", "pi3", "mg3", "pic", "pix", "bin"]
         if trs80Extensions.contains(fileExtension) {

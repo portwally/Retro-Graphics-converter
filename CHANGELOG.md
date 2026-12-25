@@ -11,6 +11,11 @@
 - **Import Messages**: opening disk images no longer ends with "Loaded 0 image(s)", and unreadable files and disk images are named
 - **Export Errors**: pictures that could not be exported are listed with the reason, also for screensavers and movies. A failed upscale is no longer saved at 1x
 - **Disk Catalog Import**: selected files that are not marked as pictures but can be decoded are now imported, files that are not pictures are named, and progress is shown
+- **Long Folder Scans**: reading files can be stopped with a Stop button (or Esc); what was found so far is kept. Files over 100 MB inside a folder are skipped
+- **Movie Export**: an existing movie is only replaced once the new one is finished
+- **Screensaver Export**: exporting again under the same name moves the pictures that are no longer part of it to the Trash
+- **ZX Spectrum Screens without Colors**: `.scr` files with only the 6,144 pixel bytes were drawn as noise by the CoCo decoder; they now open in black and white
+- **Help**: `.trd` and `.img` added to the list of disk images
 
 ## Version 4.6.1 - 2026-12-10
 
